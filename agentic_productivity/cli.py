@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import __version__
 from .bb import BbPlacement, combine_placement, scan_bb
-from .cloudroom import scan_cloudroom
+from .cloudroom import cloudroom_db_path, scan_cloudroom
 from .collectors import (
     CollectorContext,
     collect_all,
@@ -311,6 +311,18 @@ def _import_cloud(database: Database, now: datetime) -> dict[str, Any]:
     return {"status": pull.get("status"), "imported": imported, "replayed": replayed, "detail": pull.get("detail")}
 
 
+def _profiles_overlap(bb_root: Path, cloudroom_root: Path) -> bool:
+    bb_db = bb_root / "bb.db"
+    cloudroom_db = cloudroom_db_path(cloudroom_root)
+    if bb_root.resolve() == cloudroom_root.resolve() or (
+        bb_root.is_dir() and cloudroom_root.is_dir() and bb_root.samefile(cloudroom_root)
+    ):
+        return True
+    return bb_db.resolve() == cloudroom_db.resolve() or (
+        bb_db.is_file() and cloudroom_db.is_file() and bb_db.samefile(cloudroom_db)
+    )
+
+
 def _observe_messages(
     database: Database, home: Path, start: date, end: date, now: datetime,
 ) -> dict[str, Any]:
@@ -323,11 +335,8 @@ def _observe_messages(
             sources[source] = MessageScan((), Coverage(
                 scan.coverage.harness, True, "unavailable", "Previously measured profile is missing",
             ))
-    bb_path = Path(os.environ.get("BB_DATA_DIR", home / ".bb")).expanduser() / "bb.db"
-    cloudroom_path = home / ".gui-cloudroom/bb.db"
-    if bb_path.resolve() == cloudroom_path.resolve() or (
-        bb_path.is_file() and cloudroom_path.is_file() and bb_path.samefile(cloudroom_path)
-    ):
+    bb_root = Path(os.environ.get("BB_DATA_DIR", home / ".bb")).expanduser()
+    if _profiles_overlap(bb_root, home / ".gui-cloudroom"):
         sources = {source: MessageScan((), Coverage(
             harness, True, "error", "BB and Cloudroom profiles overlap; restore separate sources",
         )) for source, harness in MESSAGE_SOURCES.items()}
@@ -348,7 +357,7 @@ def _observe_bb(database: Database, home: Path, now: datetime) -> dict[str, Any]
                 sample.coverage.harness, True, "unavailable", "Previously measured profile is missing",
             ))
     bb_root = Path(os.environ.get("BB_DATA_DIR", home / ".bb")).expanduser()
-    if (bb_root / "bb.db").resolve() == (home / ".gui-cloudroom/bb.db").resolve():
+    if _profiles_overlap(bb_root, home / ".gui-cloudroom"):
         sources["cloudroom"] = BbPlacement(None, None, None, Coverage(
             "Cloudroom placement", True, "error", "BB and Cloudroom profiles overlap; restore separate sources",
         ))

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, tzinfo
 from pathlib import Path
 
+from .cloudroom import cloudroom_db_path
 from .fingerprints import FingerprintSigner
 from .model import Coverage
 
@@ -62,7 +63,8 @@ def scan_messages(
         first = int(datetime.combine(start, time.min, zone).timestamp() * 1000)
         last = int(datetime.combine(end + timedelta(days=1), time.min, zone).timestamp() * 1000)
         target = "t.execution_target" if source == "cloudroom" else "'local'"
-        with closing(sqlite3.connect((root / "bb.db").as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
+        db_path = cloudroom_db_path(root) if source == "cloudroom" else root / "bb.db"
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(f"""
                 SELECT e.created_at, t.created_at AS thread_created_at,

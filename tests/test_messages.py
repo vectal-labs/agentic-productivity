@@ -32,11 +32,11 @@ class MessageTests(unittest.TestCase):
         self.now = datetime(2026, 9, 22, 12, tzinfo=self.zone)
         self.signer = FingerprintSigner(b"test-key-not-a-secret" * 2)
         self.connections = {}
-        for source, directory in (("bb", ".bb"), ("cloudroom", ".gui-cloudroom")):
+        for source, directory, filename in (("bb", ".bb", "bb.db"), ("cloudroom", ".gui-cloudroom", "cloudroom.db")):
             root = self.home / directory
             root.mkdir()
             (root / "host-id").write_text("private-local-host")
-            connection = sqlite3.connect(root / "bb.db")
+            connection = sqlite3.connect(root / filename)
             self.addCleanup(connection.close)
             self.connections[source] = connection
             connection.executescript("""
@@ -270,6 +270,23 @@ class MessageTests(unittest.TestCase):
                 short = build_report(database, self.now.date(), days=7).charts[3].config
                 self.assertEqual(len(short["data"]["labels"]), 1)
                 self.assertIn("last 7 days", short["options"]["plugins"]["subtitle"]["text"])
+
+    def test_cloudroom_db_prefers_cloudroom_db_and_falls_back_to_legacy_bb_db(self):
+        self.event("cloudroom", "cloud-1", thread="private-cloud-thread")
+        self.connections["cloudroom"].close()
+        root = self.home / ".gui-cloudroom"
+        (root / "cloudroom.db").rename(root / "bb.db")
+        # Legacy bb.db is read when cloudroom.db is absent or a 0-byte placeholder.
+        (root / "cloudroom.db").write_bytes(b"")
+        result = self.scan()
+        self.assertEqual(result["sources"]["cloudroom"]["coverage"], "full")
+        row = self.database.user_message_series(self.now.date(), self.now.date())[0]
+        self.assertEqual((row["local_count"], row["cloud_count"]), (0, 1))
+        # A non-empty cloudroom.db takes precedence over a leftover bb.db.
+        (root / "cloudroom.db").unlink()
+        (root / "bb.db").rename(root / "cloudroom.db")
+        (root / "bb.db").write_text("corrupt leftover")
+        self.assertEqual(self.scan()["sources"]["cloudroom"]["coverage"], "full")
 
 
 if __name__ == "__main__":

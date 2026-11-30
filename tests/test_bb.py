@@ -76,11 +76,11 @@ class BbTests(unittest.TestCase):
         status = "unavailable" if local is None else "partial" if unknown else "full"
         return BbPlacement(local, cloud, unknown, Coverage("BB placement", True, status))
 
-    def cloudroom_registry(self) -> sqlite3.Connection:
+    def cloudroom_registry(self, filename: str = "cloudroom.db") -> sqlite3.Connection:
         root = self.home / ".gui-cloudroom"
         root.mkdir()
         (root / "host-id").write_text("private-gui-local")
-        connection = sqlite3.connect(root / "bb.db")
+        connection = sqlite3.connect(root / filename)
         self.addCleanup(connection.close)
         connection.executescript("""
             PRAGMA journal_mode=WAL;
@@ -301,9 +301,10 @@ class BbTests(unittest.TestCase):
         self.assertEqual(scan_cloudroom(self.home).coverage.status, "error")
         connection.close()
         root = self.home / ".gui-cloudroom"
-        (root / "bb.db").unlink()
+        (root / "cloudroom.db").unlink()
         missing_file = cli._observe_bb(self.database, self.home, self.now + timedelta(minutes=15))
         self.assertIsNone(missing_file["cloud_percent"])
+        self.assertFalse((root / "cloudroom.db").exists())
         self.assertFalse((root / "bb.db").exists())
         root.rename(self.home / "missing-profile")
         missing_profile = cli._observe_bb(self.database, self.home, self.now + timedelta(minutes=20))

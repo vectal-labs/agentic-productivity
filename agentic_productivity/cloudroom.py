@@ -8,6 +8,23 @@ from .bb import BbPlacement
 from .model import Coverage
 
 
+def cloudroom_db_path(root: Path) -> Path:
+    """Return Cloudroom's SQLite registry, preferring cloudroom.db over legacy bb.db."""
+    current = root / "cloudroom.db"
+    legacy = root / "bb.db"
+    try:
+        if current.is_file() and current.stat().st_size > 0:
+            return current
+    except OSError:
+        return current
+    try:
+        if legacy.is_file():
+            return legacy
+    except OSError:
+        return legacy
+    return current
+
+
 def scan_cloudroom(home: Path) -> BbPlacement:
     """Read placement metadata only; never query prompts or connection credentials."""
     root = home / ".gui-cloudroom"
@@ -26,7 +43,7 @@ def scan_cloudroom(home: Path) -> BbPlacement:
         if not local_host:
             return missing("unavailable", "Cloudroom local machine identity is missing")
         # Do not use immutable=1: the GUI can be writing to the WAL while we scan.
-        with closing(sqlite3.connect((root / "bb.db").as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
+        with closing(sqlite3.connect(cloudroom_db_path(root).as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
             rows = connection.execute("""
                 SELECT t.id, t.execution_target, t.visibility, e.host_id,
                     h.id, h.destroyed_at
