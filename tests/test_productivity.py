@@ -26,6 +26,7 @@ from agentic_productivity.collectors import (  # noqa: E402
     CollectorContext,
     _collect_pi_family,
     _readonly_sqlite,
+    collect_all,
     collect_amp,
     collect_antigravity,
     collect_claude,
@@ -48,6 +49,7 @@ from agentic_productivity.collectors import (  # noqa: E402
     detect_code_roots,
 )
 from agentic_productivity.database import Database  # noqa: E402
+from agentic_productivity.fingerprints import FingerprintSigner  # noqa: E402
 from agentic_productivity.model import (  # noqa: E402
     Collection,
     CommitResult,
@@ -1327,6 +1329,9 @@ esac
         bars = {item["label"].split("  ")[0]: item for item in config["data"]["datasets"] if item["type"] == "bar"}
         self.assertEqual(set(bars), {"Codex", "Claude Code"})  # Hermes is under 1%
         self.assertEqual(bars["Claude Code"]["backgroundColor"], HARNESS_COLORS["Claude Code"])
+        self.assertIn("Antigravity", HARNESS_COLORS)
+        self.assertEqual(config["options"]["scales"]["xTop"]["position"], "top")
+        self.assertEqual(config["options"]["scales"]["y"]["grace"], "8%")
         self.assertEqual(config["options"]["plugins"]["title"]["text"], "400 agent sessions yesterday")
         self.assertIn("trend ↑ up", config["options"]["plugins"]["subtitle"]["text"])
 
@@ -1667,6 +1672,153 @@ esac
         self.assertNotIn("webhook", plist_path.read_text(encoding="utf-8").lower())
         self.assertTrue((app / "agentic_productivity/cli.py").is_file())
         self.assertEqual(plist_path.stat().st_mode & 0o777, 0o600)
+
+
+    def test_antigravity_cli_transcripts_and_maintenance_exclusion(self) -> None:
+        conv_dir = (
+            self.home
+            / ".gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs"
+        )
+        self.write_jsonl(
+            conv_dir / "transcript.jsonl",
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": STAMP, "content": "private task"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": STAMP, "thinking": "internal"},
+                {"step_index": 2, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": STAMP, "content": "background done"},
+                {"step_index": 3, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": STAMP, "content": "", "media": [{"path": "shot.png"}]},
+            ],
+        )
+        # Chunk files and empty drafts must not count.
+        self.write_jsonl(
+            conv_dir / "chunks/transcript/00000000.jsonl",
+            [{"step_index": 0, "type": "USER_INPUT", "created_at": STAMP, "content": "chunk copy"}],
+        )
+        empty_dir = self.home / ".gemini/antigravity-cli/brain/empty-draft/.system_generated/logs"
+        self.write_jsonl(
+            empty_dir / "transcript.jsonl",
+            [{"step_index": 0, "type": "SYSTEM_MESSAGE", "created_at": STAMP, "content": "startup"}],
+        )
+
+        # Maintenance probe sessions in Factory Droid and Kimi Code must be ignored.
+        self.write_jsonl(
+            self.home / ".factory/sessions/-Users-david-.gui-cloudroom-provider-maintenance-workspace/probe.jsonl",
+            [{"type": "message", "id": "p1", "timestamp": STAMP, "message": {"role": "user", "content": "ping"}}],
+        )
+        self.write_jsonl(
+            self.home / ".factory/sessions/-Users-david-code-real-app/real.jsonl",
+            [{"type": "message", "id": "r1", "timestamp": STAMP, "message": {"role": "user", "content": "build it"}}],
+        )
+        self.write_jsonl(
+            self.home / ".kimi-code/sessions/wd_provider-maintenance-workspace_abc/s1/agents/main/wire.jsonl",
+            [{"type": "TurnBegin", "timestamp": STAMP, "payload": {"user_input": "probe"}}],
+        )
+
+        gravity = collect_antigravity(self.context)
+        droid = collect_droid(self.context)
+        kimi = collect_kimi(self.context)
+
+        self.assertEqual(gravity.session_counts()[DAY], 1)
+        self.assertEqual(gravity.prompts[DAY], 2)
+        self.assertEqual(gravity.coverage.status, "full")
+        self.assertEqual(droid.session_counts()[DAY], 1)
+        self.assertEqual(droid.prompts[DAY], 1)
+        self.assertEqual(kimi.session_counts(), {})
+
+    def test_cloudroom_cloud_collector_merges_and_deduplicates_with_local(self) -> None:
+        signer = FingerprintSigner(b"0123456789abcdef0123456789abcdef")
+        context = replace(self.context, signer=signer)
+        # Local Claude Code session that shares a native UUID with a teleported cloud thread.
+        self.write_jsonl(
+            self.home / ".claude/projects/work/shared-native-id.jsonl",
+            [
+                {
+                    "type": "user",
+                    "uuid": "local-u1",
+                    "sessionId": "shared-native-id",
+                    "timestamp": STAMP,
+                    "message": {"role": "user", "content": "local secret prompt"},
+                }
+            ],
+        )
+        cr_root = self.home / ".gui-cloudroom"
+        cr_root.mkdir(parents=True)
+        (cr_root / "host-id").write_text("host-mac\n", encoding="utf-8")
+        ts_ms = int(datetime(2026, 8, 7, 14, 0, tzinfo=TEST_ZONE).timestamp() * 1000)
+        with sqlite3.connect(cr_root / "cloudroom.db") as conn:
+            conn.executescript(
+                """
+                CREATE TABLE hosts (id TEXT PRIMARY KEY);
+                CREATE TABLE environments (id TEXT PRIMARY KEY, host_id TEXT);
+                CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, environment_id TEXT, provider_id TEXT,
+                    execution_target TEXT, source_thread_id TEXT, created_at INTEGER
+                );
+                CREATE TABLE cloudroom_threads (thread_id TEXT PRIMARY KEY, native_id TEXT);
+                CREATE TABLE events (
+                    id TEXT PRIMARY KEY, thread_id TEXT, environment_id TEXT,
+                    provider_thread_id TEXT, type TEXT, data TEXT, created_at INTEGER
+                );
+                """
+            )
+            conn.execute("INSERT INTO hosts VALUES ('host-mac')")
+            conn.execute("INSERT INTO environments VALUES ('env-local', 'host-mac')")
+            conn.executemany(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    ("thr-cloud-claude", None, "claude-code", "cloud", None, ts_ms),
+                    ("thr-teleported", None, "claude-code", "cloud", None, ts_ms),
+                    ("thr-cloud-agy", None, "acp-antigravity", "cloud", None, ts_ms),
+                    ("thr-local-claude", "env-local", "claude-code", "local", None, ts_ms),
+                    ("thr-fork", None, "claude-code", "cloud", "thr-cloud-claude", ts_ms + 60_000),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO cloudroom_threads VALUES (?, ?)",
+                [
+                    ("thr-cloud-claude", "native-cloud-1"),
+                    ("thr-teleported", "shared-native-id"),
+                    ("thr-cloud-agy", "native-agy-1"),
+                ],
+            )
+            def req(rid: str, initiator: str = "user", **extra: object) -> str:
+                payload = {
+                    "requestId": rid,
+                    "initiator": initiator,
+                    "direction": "outbound",
+                    "input": [{"type": "text", "text": "never-leak-this"}],
+                    **extra,
+                }
+                return json.dumps(payload)
+
+            conn.executemany(
+                "INSERT INTO events VALUES (?, ?, ?, ?, 'client/turn/requested', ?, ?)",
+                [
+                    ("e1", "thr-cloud-claude", None, None, req("r1", "user"), ts_ms),
+                    ("e2", "thr-cloud-claude", None, None, req("r2", "agent", senderThreadId="thr-parent"), ts_ms + 1000),
+                    ("e3", "thr-cloud-claude", None, None, req("r3", "user", retryOfRequestId="r1"), ts_ms + 2000),
+                    ("e4", "thr-teleported", None, None, req("r4", "user"), ts_ms + 3000),
+                    ("e5", "thr-cloud-agy", None, None, req("r5", "user"), ts_ms + 4000),
+                    ("e6", "thr-local-claude", "env-local", None, req("r6", "user"), ts_ms + 5000),
+                    # Inherited fork event older than fork created_at must be skipped.
+                    ("e7", "thr-fork", None, None, req("r1", "user"), ts_ms),
+                ],
+            )
+
+        collection = collect_all(context)
+        by_name = {item.harness: item for item in collection.harnesses}
+        # Claude: 1 local + 1 pure cloud (teleported shares native_id -> deduplicated to 2 total sessions).
+        # Prompts: 1 local + 2 cloud (r1, r2) + 1 teleported cloud (r4) = 4 (retry r3, local r6, fork r1 skipped).
+        self.assertEqual(by_name["Claude Code"].session_counts()[DAY], 2)
+        self.assertEqual(by_name["Claude Code"].prompts[DAY], 4)
+        self.assertEqual(by_name["Antigravity"].session_counts()[DAY], 1)
+        self.assertEqual(by_name["Antigravity"].prompts[DAY], 1)
+        self.assertEqual(by_name["Antigravity"].coverage.status, "full")
+
+        # Corrupt DB must surface an explicit error instead of a silent zero.
+        (cr_root / "cloudroom.db").write_text("not sqlite", encoding="utf-8")
+        corrupt = collect_all(context)
+        corrupt_by_name = {item.harness: item for item in corrupt.harnesses}
+        self.assertEqual(corrupt_by_name["Cloudroom cloud"].coverage.status, "error")
 
 
 if __name__ == "__main__":

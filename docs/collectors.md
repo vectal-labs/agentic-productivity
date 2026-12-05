@@ -13,7 +13,7 @@ Collectors read native local stores whenever possible. Paths are relative to the
 | Roo Code | Cursor/VS Code `globalStorage/rooveterinaryinc.roo-cline/tasks` | Initial tasks and user feedback |
 | Cline | Cursor/VS Code `globalStorage/saoudrizwan.claude-dev/tasks` | Initial tasks and user feedback |
 | GitHub Copilot | VS Code `workspaceStorage/**/chatSessions` and global chat stores | Native chat requests |
-| Antigravity | `~/Library/Application Support/Antigravity/User/globalStorage/state.vscdb` | Session timestamps only; prompt history is unavailable |
+| Antigravity | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` and legacy `~/Library/Application Support/Antigravity/User/globalStorage/state.vscdb` | CLI sessions and `USER_INPUT` prompts; legacy IDE store exposes session timestamps only |
 | Hermes | `~/.hermes/state.db` | Sessions and instruction-role messages. Cron job runs (`source='cron'`) are excluded |
 | Pi Agent | `~/.pi/agent/sessions` and `~/.bb/pi-bridge-sessions` (`BB_DATA_DIR` overrides `~/.bb`) | Native Pi transcripts from both locations; model providers such as `openai-codex` remain Pi Agent |
 | Oh My Pi | `~/.omp/agent/sessions` | Sessions, instruction-role messages, and `session_init` tasks. Child transcripts are separate sessions |
@@ -28,11 +28,11 @@ Collectors read native local stores whenever possible. Paths are relative to the
 
 ## Cloud native collector
 
-The Mac LaunchAgent runs hourly to save battery. The main Linux VM runs the same collectors from a copied runtime under `~/.local/share/corral/agentic-productivity`, on a systemd user timer every five minutes. Cloud collection continues without the Mac or BB.
+On the Mac, `collect_cloudroom_cloud` reads Cloudroom cloud-thread sessions and instruction-bearing turns directly from `~/.gui-cloudroom/cloudroom.db` (`mode=ro`, live WAL support, two-second lock timeout), merging each cloud thread into its underlying harness (Claude Code, Antigravity, Codex, Cursor CLI, Pi Agent, etc.). SQL checks input presence without returning prompt text to Python, skips retries and inherited fork events, and uses each thread's native harness session ID (`cloudroom_threads.native_id` / `provider_thread_id`) so sessions deduplicate across local and cloud.
 
-Both machines use the Mac timezone. Each collector writes opaque HMAC fingerprints into local SQLite. The Mac pulls cloud snapshot files over verified SSH and unions fingerprints. Replaying a snapshot does not change counts. BB wrappers stay out of native session and prompt totals.
+File-based collectors skip Cloudroom's `provider-maintenance-workspace` health-check paths so background probes never inflate session or prompt counts.
 
-Combined reporting starts at the next Mac-local midnight after both collectors initialize. Missing, stale, unsupported, and partial coverage is retained in local state and fallback summaries. Discord sends only chart images. Missing cloud data is never a confirmed zero.
+Legacy SSH snapshot imports (`remote.json` + Linux systemd timer) remain supported when configured; both machines use the Mac timezone and union HMAC fingerprints. Missing, stale, unsupported, and partial coverage is retained in local state and fallback summaries. Discord sends only chart images. Missing cloud data is never a confirmed zero.
 
 ## Human-message cloud adoption
 

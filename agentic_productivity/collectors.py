@@ -10,18 +10,41 @@ import sqlite3
 import stat
 import subprocess
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+from .cloudroom import cloudroom_db_path
 from .database import Database
 from .fingerprints import FingerprintSigner
 from .model import Collection, CommitResult, Coverage, HarnessResult
 
 
 INSTRUCTION_ROLES = {"user", "system", "developer"}
+MAINTENANCE_MARKER = "provider-maintenance-workspace"
+CLOUDROOM_PROVIDER_HARNESS = {
+    "claude-code": "Claude Code",
+    "codex": "Codex",
+    "acp-antigravity": "Antigravity",
+    "acp-cursor": "Cursor CLI",
+    "pi": "Pi Agent",
+    "acp-droid": "Factory Droid",
+    "acp-opencode": "OpenCode",
+    "acp-hermes-agent": "Hermes",
+    "acp-kimi": "Kimi Code",
+    "acp-fx": "FX",
+    "acp-devin": "Devin",
+    "acp-openclaw": "OpenClaw",
+    "cloudroom-agent": "Cloudroom Agent",
+}
+# Evaluate content presence inside SQLite; never load prompt text or attachments.
+_CLOUDROOM_INSTRUCTION_INPUT = """(
+    (json_extract(p.value, '$.type') = 'text'
+     AND length(trim(json_extract(p.value, '$.text'))) > 0)
+    OR json_extract(p.value, '$.type') IN ('image', 'localImage', 'localFile')
+)"""
 
 
 @dataclass(frozen=True)
@@ -80,6 +103,10 @@ def _command_installed(name: str) -> bool:
     return shutil.which(name) is not None
 
 
+def _is_maintenance_path(path: Path) -> bool:
+    return any(MAINTENANCE_MARKER in part for part in path.parts)
+
+
 def _recent_files(roots: Iterable[Path], pattern: str, start_timestamp: float) -> list[Path]:
     paths: dict[str, Path] = {}
     threshold = start_timestamp - 2 * 86400
@@ -87,6 +114,8 @@ def _recent_files(roots: Iterable[Path], pattern: str, start_timestamp: float) -
         if not root.exists():
             continue
         for path in root.rglob(pattern):
+            if _is_maintenance_path(path):
+                continue
             try:
                 if path.is_file() and path.stat().st_mtime >= threshold:
                     paths[str(path.resolve())] = path
@@ -330,6 +359,8 @@ def _collect_pi_family(
                 if not name.endswith(".jsonl"):
                     continue
                 path = Path(directory) / name
+                if _is_maintenance_path(path):
+                    continue
                 try:
                     info = path.stat()
                     if stat.S_ISREG(info.st_mode) and info.st_mtime >= threshold:
@@ -961,6 +992,15 @@ def _nested_protobuf_timestamps(data: bytes, depth: int = 0) -> list[datetime]:
     return timestamps
 
 
+def _antigravity_cli_has_instruction(row: dict[str, Any]) -> bool:
+    if row.get("type") != "USER_INPUT":
+        return False
+    if _content_has_instruction(row.get("content")):
+        return True
+    media = row.get("media")
+    return isinstance(media, list) and bool(media)
+
+
 def collect_antigravity(context: CollectorContext) -> HarnessResult:
     harness = "Antigravity"
     application = Path("/Applications/Antigravity.app")
@@ -968,65 +1008,147 @@ def collect_antigravity(context: CollectorContext) -> HarnessResult:
         context.home, "Antigravity", "User/globalStorage/state.vscdb"
     )
     database = next((item for item in candidates if item.exists()), candidates[0])
+    ide_present = application.exists() or any(item.exists() for item in candidates)
+
+    cli_home = context.home / ".gemini/antigravity-cli"
+    cli_root = cli_home / "brain"
+    cli_present = cli_home.exists() or _command_installed("agy")
+
     result = _result(harness, context)
-    if not application.exists() and not any(item.exists() for item in candidates):
+    if not ide_present and not cli_present:
         result.coverage = Coverage(harness, False, "absent")
         return result
-    if not database.exists():
-        result.coverage = Coverage(
-            harness, True, "unavailable", "native global database is missing"
-        )
-        return result
-    try:
-        with _readonly_sqlite(database) as connection:
-            row = connection.execute(
-                "SELECT value FROM ItemTable WHERE key=?",
-                ("antigravityUnifiedStateSync.trajectorySummaries",),
-            ).fetchone()
-    except sqlite3.Error:
-        result.coverage = Coverage(
-            harness, True, "error", "native global database is unreadable"
-        )
-        return result
-    if row is None:
-        result.coverage = Coverage(
-            harness, True, "partial", "native store exposes no trajectory summaries"
-        )
-        return result
-    try:
-        encoded = row[0].decode("ascii") if isinstance(row[0], bytes) else str(row[0])
-        payload = base64.b64decode(encoded, validate=True)
-        entries = [
-            value
-            for number, wire_type, value in _protobuf_fields(payload)
-            if number == 1 and wire_type == 2 and isinstance(value, bytes)
+
+    details: list[str] = []
+    status = "full"
+
+    if cli_present:
+        cli_issues = 0
+
+        def cli_error() -> None:
+            nonlocal cli_issues
+            cli_issues += 1
+
+        cli_files = [
+            path
+            for path in _recent_files([cli_root], "transcript.jsonl", context.start_timestamp)
+            if path.parent.name == "logs" and path.parent.parent.name == ".system_generated"
         ]
-        for index, entry in enumerate(entries):
-            fields = list(_protobuf_fields(entry))
-            identity_bytes = next(
-                (
-                    value
-                    for number, wire_type, value in fields
-                    if number == 1 and wire_type == 2 and isinstance(value, bytes)
-                ),
-                b"",
-            )
-            identity = identity_bytes.decode("utf-8", errors="replace") or str(index)
-            for timestamp in _nested_protobuf_timestamps(entry):
-                day = timestamp.astimezone(context.timezone).date()
+        copies = _PromptCopies()
+        for path in cli_files:
+            session_id = path.parent.parent.parent.name
+            activity: set[date] = set()
+            real_turn = False
+            for row in _json_lines(path, on_error=cli_error):
+                day = _day(row.get("created_at"), context.timezone)
+                is_instruction = _antigravity_cli_has_instruction(row)
+                if is_instruction:
+                    real_turn = True
                 if context.includes(day):
-                    result.add_session(day, identity)
-    except (ValueError, _CursorStoreError):
-        result.coverage = Coverage(
-            harness, True, "error", "trajectory summaries are unreadable"
-        )
-        return result
-    result.coverage = Coverage(
-        harness,
-        True,
-        "partial",
-        f"{len(entries)} trajectory summaries; native store omits prompt history",
-    )
+                    activity.add(day)
+                    if is_instruction:
+                        step = row.get("step_index")
+                        entry_id = f"{session_id}:{step}" if step is not None else None
+                        _record_prompt(
+                            result,
+                            copies,
+                            day,
+                            entry_id,
+                            row.get("created_at"),
+                            row,
+                            session_id=session_id,
+                            role="user",
+                            content=row.get("content") or row.get("media"),
+                        )
+            if not real_turn:
+                continue
+            for day in activity:
+                result.add_session(day, session_id)
+        cli_detail = f"{len(cli_files)} recent CLI transcripts"
+        if cli_issues:
+            cli_detail += f"; {cli_issues} malformed records"
+            status = "partial"
+        details.append(cli_detail)
+
+    if ide_present:
+        if not database.exists():
+            if not cli_present:
+                result.coverage = Coverage(
+                    harness, True, "unavailable", "native global database is missing"
+                )
+                return result
+            details.append("IDE global database is missing")
+            status = "partial"
+        else:
+            try:
+                with _readonly_sqlite(database) as connection:
+                    row = connection.execute(
+                        "SELECT value FROM ItemTable WHERE key=?",
+                        ("antigravityUnifiedStateSync.trajectorySummaries",),
+                    ).fetchone()
+            except sqlite3.Error:
+                if not cli_present:
+                    result.coverage = Coverage(
+                        harness, True, "error", "native global database is unreadable"
+                    )
+                    return result
+                details.append("IDE global database is unreadable")
+                status = "partial"
+            else:
+                if row is None:
+                    details.append("native store exposes no trajectory summaries")
+                    status = "partial"
+                else:
+                    try:
+                        encoded = (
+                            row[0].decode("ascii")
+                            if isinstance(row[0], bytes)
+                            else str(row[0])
+                        )
+                        payload = base64.b64decode(encoded, validate=True)
+                        entries = [
+                            value
+                            for number, wire_type, value in _protobuf_fields(payload)
+                            if number == 1 and wire_type == 2 and isinstance(value, bytes)
+                        ]
+                        for index, entry in enumerate(entries):
+                            fields = list(_protobuf_fields(entry))
+                            identity_bytes = next(
+                                (
+                                    value
+                                    for number, wire_type, value in fields
+                                    if number == 1
+                                    and wire_type == 2
+                                    and isinstance(value, bytes)
+                                ),
+                                b"",
+                            )
+                            identity = (
+                                identity_bytes.decode("utf-8", errors="replace")
+                                or str(index)
+                            )
+                            for timestamp in _nested_protobuf_timestamps(entry):
+                                day = timestamp.astimezone(context.timezone).date()
+                                if context.includes(day):
+                                    result.add_session(day, identity)
+                    except (ValueError, _CursorStoreError):
+                        if not cli_present:
+                            result.coverage = Coverage(
+                                harness,
+                                True,
+                                "error",
+                                "trajectory summaries are unreadable",
+                            )
+                            return result
+                        details.append("IDE trajectory summaries are unreadable")
+                        status = "partial"
+                    else:
+                        details.append(
+                            f"{len(entries)} trajectory summaries; native store omits prompt history"
+                        )
+                        status = "partial"
+
+    result.coverage = Coverage(harness, True, status, "; ".join(details))
     return result
 
 
@@ -1931,6 +2053,202 @@ COLLECTORS: tuple[Callable[[CollectorContext], HarnessResult], ...] = (
 )
 
 
+def _cloudroom_harness_name(provider_id: Any) -> str | None:
+    if not isinstance(provider_id, str):
+        return None
+    key = provider_id.strip()
+    if not key:
+        return None
+    mapped = CLOUDROOM_PROVIDER_HARNESS.get(key)
+    if mapped is not None:
+        return mapped
+    return key.removeprefix("acp-").replace("-", " ").title()
+
+
+def collect_cloudroom_cloud(
+    context: CollectorContext,
+) -> tuple[dict[str, HarnessResult], Coverage]:
+    """Read Cloudroom cloud-thread sessions and prompts without loading prompt text."""
+    harness_name = "Cloudroom cloud"
+    root = context.home / ".gui-cloudroom"
+    try:
+        root.stat()
+    except FileNotFoundError:
+        return {}, Coverage(harness_name, False, "absent", "Cloudroom profile is absent")
+    except OSError:
+        return {}, Coverage(harness_name, True, "unavailable", "Cloudroom profile is unreadable")
+
+    try:
+        local_host = (root / "host-id").read_text(encoding="utf-8").strip()
+        if not local_host:
+            return {}, Coverage(harness_name, True, "unavailable", "Cloudroom local machine identity is missing")
+        db_path = cloudroom_db_path(root)
+        if not db_path.is_file():
+            return {}, Coverage(harness_name, True, "unavailable", "Cloudroom registry is missing")
+
+        first = int(datetime.combine(context.start, time.min, context.timezone).timestamp() * 1000)
+        last = int(
+            datetime.combine(context.end + timedelta(days=1), time.min, context.timezone).timestamp()
+            * 1000
+        )
+        results: dict[str, HarnessResult] = {}
+        copies_by_harness: dict[str, _PromptCopies] = {}
+        seen_requests: set[str] = set()
+        total_sessions = 0
+        total_prompts = 0
+
+        # Do not use immutable=1: the GUI can be writing to the WAL while we scan.
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
+            connection.row_factory = sqlite3.Row
+            tables = {
+                str(row[0])
+                for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if not {"events", "threads"} <= tables:
+                return {}, Coverage(harness_name, True, "error", "Cloudroom registry schema is incomplete")
+            has_cloudroom_threads = "cloudroom_threads" in tables
+            has_envs = "environments" in tables
+            has_hosts = "hosts" in tables
+            thread_cols = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(threads)")
+            }
+            event_cols = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(events)")
+            }
+            target_expr = "t.execution_target" if "execution_target" in thread_cols else "NULL"
+            forked_expr = "t.source_thread_id IS NOT NULL" if "source_thread_id" in thread_cols else "0"
+            provider_expr = "t.provider_id" if "provider_id" in thread_cols else "NULL"
+            native_expr = "ct.native_id" if has_cloudroom_threads else "NULL"
+            provider_thread_expr = "e.provider_thread_id" if "provider_thread_id" in event_cols else "NULL"
+            host_expr = "env.host_id" if has_envs else "NULL"
+            registered_expr = "h.id" if (has_envs and has_hosts) else "NULL"
+            ct_join = "LEFT JOIN cloudroom_threads ct ON ct.thread_id = t.id" if has_cloudroom_threads else ""
+            env_join = (
+                "LEFT JOIN environments env ON env.id = COALESCE(e.environment_id, t.environment_id)"
+                if has_envs
+                else ""
+            )
+            host_join = "LEFT JOIN hosts h ON h.id = env.host_id" if (has_envs and has_hosts) else ""
+
+            rows = connection.execute(
+                f"""
+                SELECT e.id AS event_id, e.created_at, t.created_at AS thread_created_at,
+                    {forked_expr} AS forked,
+                    {target_expr} AS target,
+                    {host_expr} AS host_id,
+                    {registered_expr} AS registered_host,
+                    t.id AS thread_id,
+                    {provider_expr} AS provider_id,
+                    {native_expr} AS native_id,
+                    {provider_thread_expr} AS provider_thread_id,
+                    json_extract(e.data, '$.requestId') AS request_id,
+                    json_extract(e.data, '$.initiator') AS initiator,
+                    json_extract(e.data, '$.direction') AS direction,
+                    (json_extract(e.data, '$.retryOfRequestId') IS NOT NULL
+                     OR json_extract(e.data, '$.retryAttempt') IS NOT NULL
+                     OR json_extract(e.data, '$.continuationOfRequestId') IS NOT NULL) AS retry,
+                    CASE WHEN json_type(e.data, '$.inputGroups') = 'array' THEN
+                        (SELECT count(*) FROM json_each(e.data, '$.inputGroups') g
+                         WHERE EXISTS (SELECT 1 FROM json_each(g.value) p WHERE {_CLOUDROOM_INSTRUCTION_INPUT}))
+                    ELSE EXISTS (SELECT 1 FROM json_each(e.data, '$.input') p WHERE {_CLOUDROOM_INSTRUCTION_INPUT})
+                    END AS message_count
+                FROM events e
+                LEFT JOIN threads t ON t.id = e.thread_id
+                {ct_join}
+                {env_join}
+                {host_join}
+                WHERE e.type = 'client/turn/requested'
+                    AND e.created_at >= ? AND e.created_at < ?
+                ORDER BY e.created_at, t.created_at
+                """,
+                (first, last),
+            )
+            for row in rows:
+                if row["initiator"] not in {"user", "agent", "system"} or row["direction"] != "outbound":
+                    continue
+                if row["retry"]:
+                    continue
+                thread_created = row["thread_created_at"]
+                inherited = bool(
+                    row["forked"]
+                    and thread_created is not None
+                    and thread_created > row["created_at"]
+                )
+                if inherited:
+                    continue
+                is_cloud = row["target"] == "cloud" or (
+                    row["host_id"] is not None
+                    and row["host_id"] != local_host
+                    and row["registered_host"] is not None
+                )
+                if not is_cloud:
+                    continue
+                message_count = int(row["message_count"] or 0)
+                if message_count <= 0:
+                    continue
+                harness = _cloudroom_harness_name(row["provider_id"])
+                if harness is None:
+                    continue
+                day = _day(row["created_at"], context.timezone)
+                if not context.includes(day):
+                    continue
+                request_id = str(row["request_id"] or "").strip() or f"event-{row['event_id']}"
+                if request_id in seen_requests:
+                    continue
+                seen_requests.add(request_id)
+                session_id = (
+                    str(row["native_id"] or "").strip()
+                    or str(row["provider_thread_id"] or "").strip()
+                    or str(row["thread_id"] or "").strip()
+                )
+                if not session_id:
+                    continue
+                target_result = results.get(harness)
+                if target_result is None:
+                    target_result = _result(harness, context)
+                    results[harness] = target_result
+                    copies_by_harness[harness] = _PromptCopies()
+                target_result.add_session(day, session_id)
+                copies = copies_by_harness[harness]
+                for index in range(message_count):
+                    _record_prompt(
+                        target_result,
+                        copies,
+                        day,
+                        f"cloudroom:{request_id}:{index}",
+                        row["created_at"],
+                        session_id=session_id,
+                        role=str(row["initiator"]),
+                    )
+                total_prompts += message_count
+        total_sessions = sum(len(ids) for item in results.values() for ids in item.session_ids.values())
+        return results, Coverage(
+            harness_name,
+            True,
+            "full",
+            f"{total_sessions} cloud session-days; {total_prompts} prompts",
+        )
+    except (OSError, UnicodeError):
+        return {}, Coverage(harness_name, True, "unavailable", "Cloudroom profile or host identity is unreadable")
+    except (sqlite3.DatabaseError, ValueError, OverflowError, TypeError):
+        return {}, Coverage(harness_name, True, "error", "Cloudroom cloud registry could not be read")
+
+
+def _merge_harness_result(target: HarnessResult, source: HarnessResult) -> None:
+    for day, session_ids in source.session_ids.items():
+        target.session_ids[day].update(session_ids)
+    if target.signer is None:
+        for day, count in source.prompts.items():
+            target.prompts[day] += count
+    else:
+        for day, fingerprints in source.prompt_fingerprints.items():
+            existing = target.prompt_fingerprints[day]
+            before = len(existing)
+            existing.update(fingerprints)
+            target.prompts[day] += len(existing) - before
+    target.ambiguous_prompts += source.ambiguous_prompts
+
+
 def collect_all(context: CollectorContext) -> Collection:
     if context.skip_commits:
         commits = CommitResult(
@@ -1940,6 +2258,7 @@ def collect_all(context: CollectorContext) -> Collection:
     else:
         commits = collect_commits(context)
     results: list[HarnessResult] = []
+    by_harness: dict[str, HarnessResult] = {}
     for collector in COLLECTORS:
         try:
             result = collector(context)
@@ -1965,4 +2284,45 @@ def collect_all(context: CollectorContext) -> Collection:
                 detail,
             )
         results.append(result)
+        by_harness[result.harness] = result
+
+    if context.machine == "mac":
+        cloud_results, cloud_coverage = collect_cloudroom_cloud(context)
+        for harness, cloud_result in cloud_results.items():
+            cloud_sessions = sum(len(ids) for ids in cloud_result.session_ids.values())
+            existing = by_harness.get(harness)
+            if existing is None:
+                cloud_result.coverage = Coverage(
+                    harness, True, "full", f"{cloud_sessions} Cloudroom cloud session-days"
+                )
+                results.append(cloud_result)
+                by_harness[harness] = cloud_result
+            else:
+                _merge_harness_result(existing, cloud_result)
+                if cloud_sessions and existing.coverage is not None:
+                    if existing.coverage.status == "absent":
+                        existing.coverage = Coverage(
+                            harness,
+                            True,
+                            "full",
+                            f"{cloud_sessions} Cloudroom cloud session-days",
+                        )
+                    else:
+                        extra = f"{cloud_sessions} Cloudroom cloud session-days"
+                        detail = (
+                            f"{existing.coverage.detail}; {extra}"
+                            if existing.coverage.detail
+                            else extra
+                        )
+                        existing.coverage = Coverage(
+                            existing.coverage.harness,
+                            True,
+                            existing.coverage.status,
+                            detail,
+                        )
+        if cloud_coverage.status in {"unavailable", "error"}:
+            error_result = _result(cloud_coverage.harness, context)
+            error_result.coverage = cloud_coverage
+            results.append(error_result)
+
     return Collection(context.start, context.end, commits, tuple(results))

@@ -513,6 +513,7 @@ def _doctor(home: Path, database: Database, zone) -> dict[str, Any]:
     commands = (
         "codex",
         "claude",
+        "agy",
         "cursor-agent",
         "hermes",
         "pi",

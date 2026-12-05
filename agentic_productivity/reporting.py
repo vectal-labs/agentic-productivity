@@ -35,6 +35,7 @@ MOCK_PNG = base64.b64decode(
 # Fixed per harness so a color means the same harness on every day's chart.
 HARNESS_COLORS = {
     "Claude Code": "#D97757",  # Anthropic clay
+    "Antigravity": "#38BDF8",  # sky cyan
     "Codex": "#10A37F",  # OpenAI green
     "Cursor CLI": "#A1A1AA",
     "Cursor GUI": "#E4E4E7",
@@ -43,6 +44,8 @@ HARNESS_COLORS = {
     "OpenCode": "#60A5FA",
     "Hermes": "#A78BFA",
     "GitHub Copilot": "#8957E5",
+    "Kimi Code": "#22D3EE",
+    "FX": "#FB923C",
 }
 OTHER_HARNESS_COLOR = "#64748B"
 # Harnesses below this share of the window are left off the bars; totals still count them.
@@ -291,6 +294,15 @@ def _harness_config(
                                         "filter": HIDE_UNDERSCORE_LEGEND, "sort": LEGEND_IN_DATASET_ORDER})
     plugins["datalabels"] = {"display": False}
     options["scales"]["x"]["ticks"].update({"font": {"size": 20}, "maxTicksLimit": 9})
+    # Keep a clean gap between the top legend and the highest Y-axis tick label.
+    options["scales"]["xTop"] = {
+        "position": "top",
+        "display": True,
+        "grid": {"display": False},
+        "border": {"display": False},
+        "ticks": {"display": True, "color": "rgba(0,0,0,0)", "font": {"size": 16}, "maxTicksLimit": 1},
+    }
+    options["scales"]["y"]["grace"] = "8%"
     options["scales"]["y"]["ticks"].update({"font": {"size": 20}, "maxTicksLimit": 6, "padding": 10})
     options["layout"]["padding"] = {"left": 44, "right": 56, "top": 36, "bottom": 28}
 
