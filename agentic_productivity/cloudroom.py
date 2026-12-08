@@ -8,6 +8,18 @@ from .bb import BbPlacement
 from .model import Coverage
 
 
+def sqlite_file_signature(db_path: Path) -> tuple[int, int, int]:
+    """Return (inode, combined_size, latest_mtime_ns) across the DB and optional WAL."""
+    st = db_path.stat()
+    wal = db_path.with_name(db_path.name + "-wal")
+    try:
+        wst = wal.stat()
+        wal_size, wal_mtime = wst.st_size, wst.st_mtime_ns
+    except OSError:
+        wal_size, wal_mtime = 0, 0
+    return st.st_ino, st.st_size + wal_size, max(st.st_mtime_ns, wal_mtime)
+
+
 def cloudroom_db_path(root: Path) -> Path:
     """Return Cloudroom's SQLite registry, preferring cloudroom.db over legacy bb.db."""
     current = root / "cloudroom.db"

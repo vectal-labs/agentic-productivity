@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import resource
 import shutil
 import sys
@@ -130,6 +131,15 @@ def _code_root_override() -> Path | None:
     return Path(value).expanduser().resolve() if value else None
 
 
+def _should_refresh_code_roots(database: Database, now: datetime) -> bool:
+    if _code_root_override() is not None:
+        return False
+    if not database.code_roots():
+        return True
+    last = database.code_roots_last_detected()
+    return last is None or (now - last) >= timedelta(days=7)
+
+
 def _code_roots(
     database: Database,
     home: Path,
@@ -174,6 +184,7 @@ def _collect(
     now: datetime,
     refresh_code_roots: bool = True,
     snapshot: bool = False,
+    incremental: bool = True,
 ) -> dict[str, Any]:
     start = end - timedelta(days=days - 1)
     zone = now.tzinfo or local_timezone()
@@ -195,9 +206,12 @@ def _collect(
         signer=signer,
         machine=machine,
         skip_commits=machine != "mac",
+        incremental=incremental,
     )
     collection = collect_all(context)
     database.store_collection(collection, now)
+    if incremental and context.pending_states:
+        database.set_scan_states(context.pending_states)
     coverage_items = [collection.commits.coverage]
     coverage_items.extend(
         result.coverage for result in collection.harnesses if result.coverage is not None
@@ -245,9 +259,12 @@ def _observe_cursor_cli(database: Database, home: Path, now: datetime) -> dict[s
         timezone=zone,
         signer=_signer(database.path.parent),
         machine=_machine(),
+        incremental=True,
     )
     result = collect_cursor_cli(context)
     database.store_harness_result(result, now.date(), now.date(), now)
+    if context.pending_states:
+        database.set_scan_states(context.pending_states)
     return {
         "coverage": result.coverage.status if result.coverage else "error",
         "sessions": result.session_counts().get(now.date(), 0),
@@ -264,7 +281,12 @@ def _import_cloud(database: Database, now: datetime) -> dict[str, Any]:
     replayed = 0
     invalid = 0
     if incoming.is_dir():
+        imported_slots = database.imported_slots("cloud")
         for path in sorted(incoming.glob("*.json")):
+            match = re.fullmatch(r"cloud-(\d+)\.json", path.name)
+            if match and int(match.group(1)) in imported_slots:
+                replayed += 1
+                continue
             try:
                 payload = load_snapshot(path)
                 if payload["machine"] != "cloud" or path.name != f"cloud-{payload['slot']}.json":
@@ -273,6 +295,7 @@ def _import_cloud(database: Database, now: datetime) -> dict[str, Any]:
                 invalid += 1
                 continue
             result = database.import_snapshot(payload, now)
+            imported_slots.add(int(payload["slot"]))
             if result["status"] == "imported":
                 imported += 1
             else:
@@ -328,19 +351,28 @@ def _observe_messages(
 ) -> dict[str, Any]:
     seen = database.user_message_sources_seen()
     signer = _signer(database.path.parent)
-    sources = {source: scan_messages(home, source, start, end, now.tzinfo or local_timezone(), signer)
-               for source in MESSAGE_SOURCES}
+    pending_states: list[tuple[str, int, int, int, int, str, str, str, str]] = []
+    sources = {
+        source: scan_messages(
+            home, source, start, end, now.tzinfo or local_timezone(), signer,
+            database=database, pending_states=pending_states,
+        )
+        for source in MESSAGE_SOURCES
+    }
     for source, scan in sources.items():
         if scan.coverage.status == "absent" and source in seen:
             sources[source] = MessageScan((), Coverage(
                 scan.coverage.harness, True, "unavailable", "Previously measured profile is missing",
             ))
     bb_root = Path(os.environ.get("BB_DATA_DIR", home / ".bb")).expanduser()
-    if _profiles_overlap(bb_root, home / ".gui-cloudroom"):
+    overlapped = _profiles_overlap(bb_root, home / ".gui-cloudroom")
+    if overlapped:
         sources = {source: MessageScan((), Coverage(
             harness, True, "error", "BB and Cloudroom profiles overlap; restore separate sources",
         )) for source, harness in MESSAGE_SOURCES.items()}
     database.store_user_messages(sources, start, end, now)
+    if not overlapped and pending_states:
+        database.set_scan_states(pending_states)
     return {
         "start": start.isoformat(), "end": end.isoformat(),
         "sources": {source: {"coverage": scan.coverage.status, "detail": scan.coverage.detail}
@@ -434,6 +466,7 @@ def _execute_report(
     force: bool,
     dry_run: bool,
     mock: bool,
+    skip_cloud_import: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     if database.is_sent(report_day) and not force and not mock and not dry_run:
         return 0, {"status": "already-sent", "report_day": report_day.isoformat()}
@@ -452,8 +485,22 @@ def _execute_report(
             "report_day": report_day.isoformat(),
         }
 
-    collection = _collect(database, home, end=report_day, days=days, now=now)
-    if not mock:
+    collect_days = days
+    if not force and not mock and days > 3:
+        last_day = database.last_collected_day()
+        if last_day is not None and last_day >= report_day - timedelta(days=days - 1):
+            gap_days = max(3, (report_day - last_day).days + 2)
+            collect_days = min(days, gap_days)
+    collection = _collect(
+        database,
+        home,
+        end=report_day,
+        days=collect_days,
+        now=now,
+        refresh_code_roots=force or mock or _should_refresh_code_roots(database, now),
+        incremental=not force and not mock,
+    )
+    if not mock and not skip_cloud_import:
         cloud_import = _import_cloud(database, now)
     else:
         cloud_import = None
@@ -683,14 +730,14 @@ def main(argv: list[str] | None = None) -> int:
         bb_observation = _observe_bb(database, home, now)
         observation = _observe_cursor_cli(database, home, now)
         cloud_import = _import_cloud(database, now)
-        _collect(
-            database,
-            home,
-            end=now.date(),
-            days=3,
-            now=now,
-            refresh_code_roots=False,
-        )
+        if _machine() == "mac":
+            _observe_messages(
+                database,
+                home,
+                now.date() - timedelta(days=2),
+                now.date(),
+                now,
+            )
     if arguments.command == "run" and not arguments.force and not arguments.dry_run:
         report_zone = _report_zone(zone)
         report_clock = now.astimezone(report_zone)
@@ -716,6 +763,7 @@ def main(argv: list[str] | None = None) -> int:
         force=arguments.force or is_mock,
         dry_run=arguments.dry_run,
         mock=is_mock,
+        skip_cloud_import=arguments.command == "run",
     )
     if observation is not None:
         result["cursor_observation"] = observation

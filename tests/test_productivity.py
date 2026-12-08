@@ -1820,6 +1820,112 @@ esac
         corrupt_by_name = {item.harness: item for item in corrupt.harnesses}
         self.assertEqual(corrupt_by_name["Cloudroom cloud"].coverage.status, "error")
 
+    def test_incremental_collect_skips_unchanged_files_and_untouched_git_repos(self) -> None:
+        signer = FingerprintSigner(b"0123456789abcdef0123456789abcdef")
+        session_path = self.home / ".claude/projects/work/private-session.jsonl"
+        self.write_jsonl(
+            session_path,
+            [
+                {
+                    "type": "user",
+                    "uuid": "u1",
+                    "sessionId": "s1",
+                    "timestamp": STAMP,
+                    "message": {"role": "user", "content": "first"},
+                }
+            ],
+        )
+        repo = self.code / "idle-repo"
+        self.create_git_commit(repo, "a.txt")
+        old_ts = datetime(2026, 7, 1, 12, 0, tzinfo=TEST_ZONE).timestamp()
+        for p in (repo / ".git/logs").rglob("*"):
+            if p.is_file():
+                os.utime(p, (old_ts, old_ts))
+
+        ctx1 = replace(self.context, signer=signer, incremental=True)
+        with mock.patch("agentic_productivity.collectors._git", side_effect=AssertionError("idle repo should skip git")) as _:
+            commits = collect_commits(ctx1)
+        self.assertEqual(commits.counts, {})
+        self.assertEqual(commits.coverage.status, "full")
+
+        first = collect_claude(ctx1)
+        self.assertEqual(first.prompts[DAY], 1)
+        self.database.set_scan_states(ctx1.pending_states)
+
+        ctx2 = replace(self.context, signer=signer, incremental=True)
+        with mock.patch("agentic_productivity.collectors._json_lines", side_effect=AssertionError("unchanged file should not be re-parsed")):
+            second = collect_claude(ctx2)
+        self.assertEqual(second.prompts, {})
+        self.assertEqual(second.coverage.status, "full")
+
+        # Appending to the file invalidates its stat signature and parses new prompts.
+        with session_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "type": "user",
+                "uuid": "u2",
+                "sessionId": "s1",
+                "timestamp": STAMP,
+                "message": {"role": "user", "content": "second"},
+            }) + "\n")
+        ctx3 = replace(self.context, signer=signer, incremental=True)
+        third = collect_claude(ctx3)
+        self.assertEqual(third.prompts[DAY], 2)
+
+        with self.database.connect() as conn:
+            dump = "\n".join(conn.iterdump())
+        self.assertNotIn("private-session.jsonl", dump)
+
+    def test_hourly_run_skips_heavy_collection_and_daily_run_uses_gap_window(self) -> None:
+        from datetime import timedelta
+        from io import StringIO
+
+        yesterday = DAY - timedelta(days=1)
+        self.database.replace_code_roots((self.code,), self.context.now)
+        # Seed a prior daily git row for 2 days ago so the daily report only needs a 3-day window.
+        with self.database.connect() as conn:
+            conn.execute(
+                "INSERT INTO daily_metrics(day, metric, harness, count, collected_at) VALUES (?, 'commits', 'git', 1, ?)",
+                ((DAY - timedelta(days=2)).isoformat(), self.context.now.isoformat()),
+            )
+        self.database.begin_delivery(yesterday, self.context.now)
+        self.database.finish_delivery(yesterday, self.context.now, sent=True)
+
+        with (
+            mock.patch.object(cli, "datetime") as clock,
+            mock.patch.object(cli, "_observe_bb", return_value={}),
+            mock.patch.object(cli, "_observe_cursor_cli", return_value={}),
+            mock.patch.object(cli, "_import_cloud", return_value={"status": "missing", "imported": 0}),
+            mock.patch.object(cli, "_observe_messages", return_value={}),
+            mock.patch.object(cli, "collect_all", side_effect=AssertionError("hourly run must not run full collect_all")),
+            mock.patch("sys.stdout", StringIO()),
+        ):
+            clock.now.return_value = self.context.now
+            self.assertEqual(cli.main(["run", "--days", "90", "--json", "--quiet"]), 0)
+
+        # Now run unsent daily 08:10 report: collects 3 days (not 90) and keeps weekly code_roots cache.
+        self.database.finish_delivery(yesterday, self.context.now, sent=False)
+        captured: dict[str, object] = {}
+
+        def fake_collect(db, home, *, end, days, now, refresh_code_roots=True, snapshot=False, incremental=True):
+            captured.update(end=end, days=days, refresh_code_roots=refresh_code_roots, incremental=incremental)
+            return {"start": (end - timedelta(days=days - 1)).isoformat(), "end": end.isoformat(), "coverage": {}, "machine": "mac"}
+
+        with (
+            mock.patch.object(cli, "datetime") as clock,
+            mock.patch.object(cli, "_observe_bb", return_value={}),
+            mock.patch.object(cli, "_observe_cursor_cli", return_value={}),
+            mock.patch.object(cli, "_import_cloud", return_value={"status": "missing", "imported": 0}),
+            mock.patch.object(cli, "_observe_messages", return_value={}),
+            mock.patch.object(cli, "_collect", side_effect=fake_collect),
+            mock.patch.object(cli, "load_webhook", return_value=None),
+            mock.patch("sys.stdout", StringIO()),
+        ):
+            clock.now.return_value = self.context.now
+            self.assertEqual(cli.main(["run", "--days", "90", "--dry-run", "--json"]), 0)
+        self.assertEqual(captured["days"], 3)
+        self.assertFalse(captured["refresh_code_roots"])
+        self.assertTrue(captured["incremental"])
+
 
 if __name__ == "__main__":
     unittest.main()

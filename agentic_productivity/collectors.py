@@ -11,12 +11,12 @@ import stat
 import subprocess
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
-from .cloudroom import cloudroom_db_path
+from .cloudroom import cloudroom_db_path, sqlite_file_signature
 from .database import Database
 from .fingerprints import FingerprintSigner
 from .model import Collection, CommitResult, Coverage, HarnessResult
@@ -59,6 +59,10 @@ class CollectorContext:
     signer: FingerprintSigner | None = None
     machine: str = "mac"
     skip_commits: bool = False
+    incremental: bool = False
+    pending_states: list[tuple[str, int, int, int, int, str, str, str, str]] = field(
+        default_factory=list, compare=False
+    )
 
     @property
     def start_timestamp(self) -> float:
@@ -66,6 +70,61 @@ class CollectorContext:
 
     def includes(self, day: date | None) -> bool:
         return day is not None and self.start <= day <= self.end
+
+
+def _file_signature(path: Path, *, sqlite_wal: bool = False) -> tuple[int, int, int]:
+    if sqlite_wal:
+        return sqlite_file_signature(path)
+    st = path.stat()
+    return st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _changed_files(
+    context: CollectorContext,
+    prefix: str,
+    paths: list[Path],
+    *,
+    sqlite_wal: bool = False,
+) -> list[tuple[Path, tuple[str, int, int, int, str] | None]]:
+    if not context.incremental or context.signer is None or not paths:
+        return [(path, None) for path in paths]
+    start_iso = context.start.isoformat()
+    resolved = [(path, f"file:{prefix}:{path.resolve()}") for path in paths]
+    states = context.database.get_scan_states([key for _, key in resolved])
+    changed: list[tuple[Path, tuple[str, int, int, int, str] | None]] = []
+    for path, key in resolved:
+        try:
+            inode, size, mtime_ns = _file_signature(path, sqlite_wal=sqlite_wal)
+        except OSError:
+            changed.append((path, None))
+            continue
+        prev = states.get(key)
+        if (
+            prev is not None
+            and (int(prev["inode"]), int(prev["size"]), int(prev["mtime_ns"])) == (inode, size, mtime_ns)
+            and prev["covered_start"]
+            and start_iso >= str(prev["covered_start"])
+        ):
+            continue
+        covered = (
+            min(start_iso, str(prev["covered_start"]))
+            if (prev is not None and prev["covered_start"] and int(prev["inode"]) == inode)
+            else start_iso
+        )
+        changed.append((path, (key, inode, size, mtime_ns, covered)))
+    return changed
+
+
+def _queue_file_state(
+    context: CollectorContext,
+    meta: tuple[str, int, int, int, str] | None,
+) -> None:
+    if meta is None:
+        return
+    key, inode, size, mtime_ns, covered = meta
+    context.pending_states.append(
+        (key, inode, size, mtime_ns, 0, covered, "full", "", context.end.isoformat())
+    )
 
 
 def _instant(value: Any, zone: tzinfo) -> datetime | None:
@@ -241,7 +300,7 @@ def collect_codex(context: CollectorContext) -> HarnessResult:
         return result
     files = _recent_files(roots, "*.jsonl", context.start_timestamp)
     copies = _PromptCopies()
-    for path in files:
+    for path, state_meta in _changed_files(context, "codex", files):
         session_id = path.stem
         activity: set[date] = set()
         real_turn = False
@@ -273,6 +332,7 @@ def collect_codex(context: CollectorContext) -> HarnessResult:
                         role=str(payload.get("role") or ""),
                         content=payload.get("content"),
                     )
+        _queue_file_state(context, state_meta)
         if not real_turn:
             continue
         for day in activity:
@@ -291,7 +351,7 @@ def collect_claude(context: CollectorContext) -> HarnessResult:
         return result
     files = _recent_files([root], "*.jsonl", context.start_timestamp)
     copies = _PromptCopies()
-    for path in files:
+    for path, state_meta in _changed_files(context, "claude", files):
         session_id = path.stem
         agent_id = ""
         activity: set[date] = set()
@@ -322,6 +382,7 @@ def collect_claude(context: CollectorContext) -> HarnessResult:
                         role="user",
                         content=message.get("content"),
                     )
+        _queue_file_state(context, state_meta)
         if not real_turn:
             continue
         identity = f"{session_id}:{agent_id}" if "/subagents/" in str(path) else session_id
@@ -372,10 +433,11 @@ def _collect_pi_family(
         result.coverage = Coverage(harness, False, "absent")
         return result
     copies = _PromptCopies()
-    for path in sorted(files.values()):
+    for path, state_meta in _changed_files(context, f"pi:{harness}", sorted(files.values())):
         session_id = path.stem
         activity: set[date] = set()
         real_turn = False
+        before_issues = issues
         for row in _json_lines(path, on_error=unreadable):
             row_type = row.get("type")
             message = row.get("message") if isinstance(row.get("message"), dict) else {}
@@ -416,6 +478,8 @@ def _collect_pi_family(
                         role=str(message.get("role") or ("system" if is_init else "")),
                         content=row.get("task") if is_init else message.get("content"),
                     )
+        if issues == before_issues:
+            _queue_file_state(context, state_meta)
         if not real_turn:
             continue
         for day in activity:
@@ -1029,16 +1093,29 @@ def collect_antigravity(context: CollectorContext) -> HarnessResult:
             nonlocal cli_issues
             cli_issues += 1
 
-        cli_files = [
-            path
-            for path in _recent_files([cli_root], "transcript.jsonl", context.start_timestamp)
-            if path.parent.name == "logs" and path.parent.parent.name == ".system_generated"
-        ]
+        cli_files: list[Path] = []
+        if cli_root.is_dir():
+            threshold = context.start_timestamp - 2 * 86400
+            try:
+                with os.scandir(cli_root) as it:
+                    for entry in it:
+                        candidate = Path(entry.path) / ".system_generated" / "logs" / "transcript.jsonl"
+                        if _is_maintenance_path(candidate):
+                            continue
+                        try:
+                            if candidate.is_file() and candidate.stat().st_mtime >= threshold:
+                                cli_files.append(candidate)
+                        except OSError:
+                            continue
+            except OSError:
+                cli_error()
+            cli_files.sort()
         copies = _PromptCopies()
-        for path in cli_files:
+        for path, state_meta in _changed_files(context, "antigravity", cli_files):
             session_id = path.parent.parent.parent.name
             activity: set[date] = set()
             real_turn = False
+            before_issues = cli_issues
             for row in _json_lines(path, on_error=cli_error):
                 day = _day(row.get("created_at"), context.timezone)
                 is_instruction = _antigravity_cli_has_instruction(row)
@@ -1060,6 +1137,8 @@ def collect_antigravity(context: CollectorContext) -> HarnessResult:
                             role="user",
                             content=row.get("content") or row.get("media"),
                         )
+            if cli_issues == before_issues:
+                _queue_file_state(context, state_meta)
             if not real_turn:
                 continue
             for day in activity:
@@ -1410,8 +1489,8 @@ def collect_cursor_cli(context: CollectorContext) -> HarnessResult:
     stores = _recent_files(roots, "store.db", context.start_timestamp)
     historical_gaps = 0
     unreadable = 0
-    acp_sessions = 0
-    for store in stores:
+    acp_sessions = sum(1 for store in stores if store.parent.parent.name == "acp-sessions")
+    for store, state_meta in _changed_files(context, "cursor_cli", stores, sqlite_wal=True):
         meta_path = store.parent / "meta.json"
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1419,8 +1498,6 @@ def collect_cursor_cli(context: CollectorContext) -> HarnessResult:
             meta = {}
         session_id = store.parent.name
         is_acp = store.parent.parent.name == "acp-sessions"
-        if is_acp:
-            acp_sessions += 1
         try:
             fallback = store.stat().st_mtime
         except OSError:
@@ -1437,6 +1514,7 @@ def collect_cursor_cli(context: CollectorContext) -> HarnessResult:
         except _CursorStoreError:
             unreadable += 1
             continue
+        _queue_file_state(context, state_meta)
         if total == 0:
             continue
         for day in {created, updated}:
@@ -1525,6 +1603,21 @@ def collect_amp(context: CollectorContext) -> HarnessResult:
             harness, True, "unavailable", "Amp login is missing; CLI was not started"
         )
         return result
+
+    amp_sig = _dir_signature(native_root)
+    amp_state_key = f"amp:{native_root.resolve()}"
+    amp_start_iso = context.start.isoformat()
+    if context.incremental and context.signer is not None and amp_sig is not None:
+        prev_amp = context.database.get_scan_state(amp_state_key)
+        if (
+            prev_amp is not None
+            and (int(prev_amp["inode"]), int(prev_amp["size"]), int(prev_amp["mtime_ns"])) == amp_sig
+            and prev_amp["status"] == "full"
+            and prev_amp["covered_start"]
+            and amp_start_iso >= str(prev_amp["covered_start"])
+        ):
+            result.coverage = Coverage(harness, True, "full", str(prev_amp["detail"]))
+            return result
 
     thread_ids: list[str] = []
     page_size = 100
@@ -1640,13 +1733,45 @@ def collect_amp(context: CollectorContext) -> HarnessResult:
             detail += "; 5000-thread safety cap reached"
         result.coverage = Coverage(harness, True, "partial", detail)
         return result
+    detail = f"{len(thread_ids)} threads exported through the native CLI"
+    if context.incremental and context.signer is not None and amp_sig is not None:
+        prev_amp = context.database.get_scan_state(amp_state_key)
+        covered = (
+            min(amp_start_iso, str(prev_amp["covered_start"]))
+            if (prev_amp is not None and prev_amp["covered_start"] and int(prev_amp["inode"]) == amp_sig[0])
+            else amp_start_iso
+        )
+        context.pending_states.append(
+            (amp_state_key, amp_sig[0], amp_sig[1], amp_sig[2], 0, covered, "full", detail, context.end.isoformat())
+        )
     result.coverage = Coverage(
         harness,
         True,
         "full",
-        f"{len(thread_ids)} threads exported through the native CLI",
+        detail,
     )
     return result
+
+
+def _dir_signature(root: Path) -> tuple[int, int, int] | None:
+    try:
+        st = root.stat()
+    except OSError:
+        return None
+    total_size = 0
+    latest_mtime = st.st_mtime_ns
+    try:
+        for entry in root.iterdir():
+            try:
+                est = entry.stat()
+            except OSError:
+                continue
+            total_size += est.st_size
+            if est.st_mtime_ns > latest_mtime:
+                latest_mtime = est.st_mtime_ns
+    except OSError:
+        return None
+    return st.st_ino, total_size, latest_mtime
 
 
 def collect_pi(context: CollectorContext) -> HarnessResult:
@@ -1867,6 +1992,11 @@ GIT_SCAN_IGNORED_DIRECTORIES = frozenset(
         "build",
         ".next",
         ".cache",
+        "target",
+        "__pycache__",
+        "Pods",
+        "DerivedData",
+        ".turbo",
     }
 )
 
@@ -1915,11 +2045,15 @@ def _discover_git_roots(code_root: Path) -> list[Path]:
     if not code_root.exists():
         return []
     roots: list[Path] = []
+    root_str = str(code_root)
     for current, directories, files in os.walk(
         code_root, topdown=True, followlinks=False
     ):
         if ".git" in files or ".git" in directories:
             roots.append(Path(current))
+            if current != root_str:
+                directories[:] = []
+                continue
         directories[:] = _pruned_git_directories(directories, home_scan=False)
     return roots
 
@@ -1937,6 +2071,75 @@ def _git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
     except (OSError, subprocess.TimeoutExpired):
         # A slow repository counts as unreadable instead of crashing the whole run.
         return subprocess.CompletedProcess(args, 1, "", "")
+
+
+def _resolve_git_dirs(root: Path) -> tuple[Path, Path] | None:
+    dot_git = root / ".git"
+    try:
+        if dot_git.is_dir():
+            git_dir = dot_git.resolve()
+            if (git_dir / "HEAD").is_file():
+                common = git_dir
+                commondir_file = git_dir / "commondir"
+                if commondir_file.is_file():
+                    raw = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw:
+                        common = (git_dir / raw).resolve()
+                return git_dir, common
+        elif dot_git.is_file():
+            first_line = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if first_line and first_line[0].startswith("gitdir:"):
+                raw = first_line[0][7:].strip()
+                git_dir = (root / raw).resolve()
+                if not git_dir.is_dir() or not (git_dir / "HEAD").is_file():
+                    return None
+                common = git_dir
+                commondir_file = git_dir / "commondir"
+                if commondir_file.is_file():
+                    craw = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    if craw:
+                        common = (git_dir / craw).resolve()
+                return git_dir, common
+    except OSError:
+        pass
+    resolved = _git("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", cwd=root)
+    lines = resolved.stdout.splitlines()
+    if resolved.returncode != 0 or len(lines) < 2:
+        return None
+    return Path(lines[0].strip()), Path(lines[1].strip())
+
+
+def _reflogs_modified_since(common_dir: Path, git_dirs: set[Path], threshold: float) -> bool:
+    log_roots: set[Path] = {common_dir / "logs", *(gd / "logs" for gd in git_dirs)}
+    worktrees_dir = common_dir / "worktrees"
+    try:
+        if worktrees_dir.is_dir():
+            for entry in worktrees_dir.iterdir():
+                log_roots.add(entry / "logs")
+    except OSError:
+        return True
+    for log_root in log_roots:
+        try:
+            if not log_root.is_dir():
+                continue
+        except OSError:
+            return True
+        stack = [log_root]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                            elif entry.stat(follow_symlinks=False).st_mtime >= threshold:
+                                return True
+                        except OSError:
+                            return True
+            except OSError:
+                return True
+    return False
 
 
 def collect_commits(context: CollectorContext) -> CommitResult:
@@ -1957,13 +2160,16 @@ def collect_commits(context: CollectorContext) -> CommitResult:
         return CommitResult({}, Coverage(harness, True, "error", "Git roots are missing"))
 
     errors = missing_roots
-    common_roots: dict[str, Path] = {}
+    common_roots: dict[Path, Path] = {}
+    git_dirs_by_common: dict[Path, set[Path]] = {}
     for root in roots.values():
-        resolved = _git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=root)
-        if resolved.returncode != 0:
+        resolved = _resolve_git_dirs(root)
+        if resolved is None:
             errors += 1
             continue
-        common_roots[resolved.stdout.strip()] = root
+        git_dir, common_dir = resolved
+        common_roots[common_dir] = root
+        git_dirs_by_common.setdefault(common_dir, set()).add(git_dir)
 
     # A commit counts when a local reflog records its creation (commit, merge,
     # cherry-pick, or rebase). Reflogs only record actions performed on this
@@ -1979,7 +2185,10 @@ def collect_commits(context: CollectorContext) -> CommitResult:
     end_dt = datetime.combine(
         context.end + timedelta(days=1), time.min, context.timezone
     ).isoformat()
-    for root in common_roots.values():
+    reflog_threshold = context.start_timestamp - 86400
+    for common_dir, root in common_roots.items():
+        if not _reflogs_modified_since(common_dir, git_dirs_by_common[common_dir], reflog_threshold):
+            continue
         reflog = _git(
             "reflog",
             "--all",
@@ -2086,6 +2295,23 @@ def collect_cloudroom_cloud(
         if not db_path.is_file():
             return {}, Coverage(harness_name, True, "unavailable", "Cloudroom registry is missing")
 
+        inode, size, mtime_ns = sqlite_file_signature(db_path)
+        start_iso = context.start.isoformat()
+        state_key = f"cloudroom_cloud:{db_path.resolve()}"
+        prev = (
+            context.database.get_scan_state(state_key)
+            if (context.incremental and context.signer is not None)
+            else None
+        )
+        if (
+            prev is not None
+            and (int(prev["inode"]), int(prev["size"]), int(prev["mtime_ns"])) == (inode, size, mtime_ns)
+            and prev["status"] == "full"
+            and prev["covered_start"]
+            and start_iso >= str(prev["covered_start"])
+        ):
+            return {}, Coverage(harness_name, True, "full", str(prev["detail"]))
+
         first = int(datetime.combine(context.start, time.min, context.timezone).timestamp() * 1000)
         last = int(
             datetime.combine(context.end + timedelta(days=1), time.min, context.timezone).timestamp()
@@ -2106,6 +2332,16 @@ def collect_cloudroom_cloud(
             }
             if not {"events", "threads"} <= tables:
                 return {}, Coverage(harness_name, True, "error", "Cloudroom registry schema is incomplete")
+            max_rowid = int(connection.execute("SELECT COALESCE(MAX(rowid), 0) FROM events").fetchone()[0])
+            incremental = bool(
+                prev is not None
+                and int(prev["inode"]) == inode
+                and int(prev["cursor_rowid"]) > 0
+                and max_rowid > int(prev["cursor_rowid"])
+                and prev["status"] == "full"
+                and prev["covered_start"]
+                and start_iso >= str(prev["covered_start"])
+            )
             has_cloudroom_threads = "cloudroom_threads" in tables
             has_envs = "environments" in tables
             has_hosts = "hosts" in tables
@@ -2129,6 +2365,10 @@ def collect_cloudroom_cloud(
                 else ""
             )
             host_join = "LEFT JOIN hosts h ON h.id = env.host_id" if (has_envs and has_hosts) else ""
+            rowid_filter = "e.rowid > ? AND " if incremental else ""
+            params: tuple[int, ...] = (
+                (int(prev["cursor_rowid"]), first, last) if incremental and prev is not None else (first, last)
+            )
 
             rows = connection.execute(
                 f"""
@@ -2157,11 +2397,11 @@ def collect_cloudroom_cloud(
                 {ct_join}
                 {env_join}
                 {host_join}
-                WHERE e.type = 'client/turn/requested'
+                WHERE {rowid_filter}e.type = 'client/turn/requested'
                     AND e.created_at >= ? AND e.created_at < ?
                 ORDER BY e.created_at, t.created_at
                 """,
-                (first, last),
+                params,
             )
             for row in rows:
                 if row["initiator"] not in {"user", "agent", "system"} or row["direction"] != "outbound":
@@ -2222,11 +2462,29 @@ def collect_cloudroom_cloud(
                     )
                 total_prompts += message_count
         total_sessions = sum(len(ids) for item in results.values() for ids in item.session_ids.values())
+        detail = (
+            f"{total_sessions} new cloud session-days; {total_prompts} prompts (incremental)"
+            if incremental
+            else f"{total_sessions} cloud session-days; {total_prompts} prompts"
+        )
+        if context.incremental and context.signer is not None:
+            covered = (
+                str(prev["covered_start"])
+                if incremental and prev is not None
+                else (
+                    min(start_iso, str(prev["covered_start"]))
+                    if (prev is not None and prev["covered_start"] and int(prev["inode"]) == inode and max_rowid >= int(prev["cursor_rowid"]))
+                    else start_iso
+                )
+            )
+            context.pending_states.append(
+                (state_key, inode, size, mtime_ns, max_rowid, covered, "full", detail, context.end.isoformat())
+            )
         return results, Coverage(
             harness_name,
             True,
             "full",
-            f"{total_sessions} cloud session-days; {total_prompts} prompts",
+            detail,
         )
     except (OSError, UnicodeError):
         return {}, Coverage(harness_name, True, "unavailable", "Cloudroom profile or host identity is unreadable")

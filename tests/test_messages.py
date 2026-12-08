@@ -288,6 +288,34 @@ class MessageTests(unittest.TestCase):
         (root / "bb.db").write_text("corrupt leftover")
         self.assertEqual(self.scan()["sources"]["cloudroom"]["coverage"], "full")
 
+    def test_incremental_rowid_scan_skips_unchanged_db_and_reads_only_new_rows(self):
+        self.event("bb", "bb-1")
+        self.event("cloudroom", "cr-1", thread="private-cloud-thread")
+        self.scan(days=2)
+        # Second scan with no DB changes skips opening bb.db and cloudroom.db completely.
+        real_connect = sqlite3.connect
+
+        def guarded_connect(target, *args, **kwargs):
+            if "mode=ro" in str(target):
+                raise AssertionError(f"should skip unchanged DB: {target}")
+            return real_connect(target, *args, **kwargs)
+
+        with mock.patch("agentic_productivity.messages.sqlite3.connect", side_effect=guarded_connect):
+            cached = self.scan(days=2)
+        self.assertEqual(cached["sources"]["bb"]["coverage"], "full")
+        self.assertEqual(cached["sources"]["cloudroom"]["coverage"], "full")
+        # Adding a new cloudroom event runs incrementally and skips unchanged bb.db.
+        self.event("cloudroom", "cr-2", thread="private-cloud-thread")
+        second = self.scan(days=2)
+        self.assertIn("incremental", second["sources"]["cloudroom"]["detail"])
+        row = self.database.user_message_series(self.now.date(), self.now.date())[0]
+        self.assertEqual((row["local_count"], row["cloud_count"]), (1, 2))
+        # Ensure scan_state never leaks raw filesystem paths.
+        with self.database.connect() as conn:
+            dump = "\n".join(conn.iterdump())
+        self.assertNotIn("cloudroom.db", dump)
+        self.assertNotIn(str(self.home), dump)
+
 
 if __name__ == "__main__":
     unittest.main()

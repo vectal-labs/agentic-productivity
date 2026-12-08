@@ -10,9 +10,9 @@
 - Interval trigger: every 3600 seconds (hourly, to save battery)
 - Wake/login trigger: `RunAtLoad`
 
-Every invocation observes Cursor CLI prompt totals, BB + Cloudroom human messages and legacy thread placement, and recent native activity, and imports cloud snapshots. Before the send time it stops without reporting. Collection continues after the morning report has been sent, without resending it.
+Every hourly invocation does only lightweight incremental checks: Cursor CLI stores changed since last check, incremental BB + Cloudroom human messages (`rowid` cursor / file signature), legacy thread placement, and any new cloud snapshots (skipping already-imported slots without reading them). Before the send time it stops without reporting. Collection continues after the morning report has been sent, without resending it.
 
-At or after 08:10, the job re-detects top-level Git roots under the home folder, collects yesterday's metrics, imports any missed cloud snapshots, and builds four charts for the previous 90 days, including weekly Local/Cloud percentages of human messages. With a webhook, it sends only the four chart images, with no message text, if yesterday has not already been delivered. Without a webhook, it saves the summary and Chart.js data locally without contacting QuickChart. The hourly interval and `RunAtLoad` provide wake catch-up when the Mac missed 08:10.
+At or after 08:10 (when yesterday has not been delivered yet), the job collects a sliding incremental window (3 days when prior history exists, automatically expanding to cover any missed days, or full 90 days on first install / `--force`), refreshes top-level Git roots weekly, and builds four charts for the previous 90 days from SQLite, including weekly Local/Cloud percentages of human messages. With a webhook, it sends only the four chart images, with no message text, if yesterday has not already been delivered. Without a webhook, it saves the summary and Chart.js data locally without contacting QuickChart. The hourly interval and `RunAtLoad` provide wake catch-up when the Mac missed 08:10.
 
 The Linux collector is `agentic-productivity.timer` in the user systemd directory. It runs `collect --snapshot` every 300 seconds, with `Persistent=true`, and does not send Discord.
 

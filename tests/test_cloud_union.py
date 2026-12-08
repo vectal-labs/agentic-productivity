@@ -492,6 +492,32 @@ class CloudUnionTests(unittest.TestCase):
         recovered = build_report(self.database, report_day, days=1)
         self.assertNotIn("cloud collector", recovered.content)
 
+    def test_already_imported_snapshots_are_skipped_without_reading(self) -> None:
+        from unittest.mock import patch
+
+        from agentic_productivity import cli
+
+        report_day = self.now.date()
+        payload = export_snapshot(
+            self.database,
+            machine="cloud",
+            slot=41,
+            now=self.now,
+            start=report_day,
+            end=report_day,
+            timezone_name="Europe/Prague",
+            coverage=[Coverage("Codex", True, "full")],
+        )
+        incoming = self.root / "state/snapshots/incoming"
+        incoming.mkdir(parents=True)
+        (incoming / "cloud-41.json").write_text(json.dumps(payload), encoding="utf-8")
+        with patch.object(cli, "pull_snapshots", return_value={"status": "missing", "detail": "none", "imported": 0}):
+            first = cli._import_cloud(self.database, self.now)
+            self.assertEqual((first["imported"], first["replayed"]), (1, 0))
+            with patch.object(cli, "load_snapshot", side_effect=AssertionError("should not re-read imported slot")):
+                second = cli._import_cloud(self.database, self.now)
+        self.assertEqual((second["imported"], second["replayed"]), (0, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

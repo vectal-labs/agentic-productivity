@@ -148,32 +148,55 @@ CREATE TABLE IF NOT EXISTS imported_snapshots (
     imported_at TEXT NOT NULL,
     PRIMARY KEY (machine, slot)
 );
+
+CREATE TABLE IF NOT EXISTS scan_state (
+    source_key TEXT PRIMARY KEY,
+    inode INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    cursor_rowid INTEGER NOT NULL DEFAULT 0,
+    covered_start TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
 """
+
+
+def _state_hash(source_key: str) -> str:
+    return hashlib.sha256(source_key.encode("utf-8")).hexdigest()
 
 
 class Database:
     def __init__(self, path: Path):
         self.path = path
+        self._schema_ready = False
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            self.path.parent.chmod(0o700)
-        except OSError:
-            pass
+        needs_init = not self._schema_ready or not self.path.exists()
+        if needs_init:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.path.parent.chmod(0o700)
+            except OSError:
+                pass
         connection = sqlite3.connect(self.path, timeout=30)
-        try:
-            self.path.chmod(0o600)
-        except OSError:
-            pass
+        if needs_init:
+            try:
+                self.path.chmod(0o600)
+            except OSError:
+                pass
         connection.row_factory = sqlite3.Row
         try:
-            connection.executescript(SCHEMA)
-            connection.execute(
-                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema', '7')"
-            )
-            connection.commit()
+            connection.execute("PRAGMA foreign_keys = ON")
+            if needs_init:
+                connection.executescript(SCHEMA)
+                connection.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema', '8')"
+                )
+                connection.commit()
+                self._schema_ready = True
             yield connection
             connection.commit()
         finally:
@@ -354,6 +377,95 @@ class Database:
         with self.connect() as connection:
             rows = connection.execute("SELECT path FROM code_roots ORDER BY path")
             return tuple(Path(str(row["path"])) for row in rows)
+
+    def code_roots_last_detected(self) -> datetime | None:
+        with self.connect() as connection:
+            row = connection.execute("SELECT MAX(detected_at) AS value FROM code_roots").fetchone()
+        if row is None or not row["value"]:
+            return None
+        try:
+            return datetime.fromisoformat(str(row["value"]))
+        except ValueError:
+            return None
+
+    def last_collected_day(self) -> date | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT MAX(day) AS value FROM daily_metrics WHERE metric='commits' AND harness='git'"
+            ).fetchone()
+        if row is None or not row["value"]:
+            return None
+        try:
+            return date.fromisoformat(str(row["value"]))
+        except ValueError:
+            return None
+
+    def get_scan_state(self, source_key: str) -> dict[str, int | str] | None:
+        return self.get_scan_states((source_key,)).get(source_key)
+
+    def get_scan_states(self, source_keys: list[str] | tuple[str, ...]) -> dict[str, dict[str, int | str]]:
+        if not source_keys:
+            return {}
+        hashed = {_state_hash(k): k for k in source_keys}
+        found: dict[str, dict[str, int | str]] = {}
+        keys = list(hashed)
+        with self.connect() as connection:
+            for offset in range(0, len(keys), 500):
+                chunk = keys[offset : offset + 500]
+                placeholders = ",".join("?" * len(chunk))
+                rows = connection.execute(
+                    f"""
+                    SELECT source_key, inode, size, mtime_ns, cursor_rowid,
+                           covered_start, status, detail, updated_at
+                    FROM scan_state WHERE source_key IN ({placeholders})
+                    """,
+                    chunk,
+                )
+                for row in rows:
+                    original = hashed.get(str(row["source_key"]))
+                    if original is not None:
+                        found[original] = dict(row)
+        return found
+
+    def set_scan_state(
+        self,
+        source_key: str,
+        *,
+        inode: int = 0,
+        size: int = 0,
+        mtime_ns: int = 0,
+        cursor_rowid: int = 0,
+        covered_start: str = "",
+        status: str = "",
+        detail: str = "",
+        updated_at: str = "",
+    ) -> None:
+        self.set_scan_states(
+            [(source_key, inode, size, mtime_ns, cursor_rowid, covered_start, status, detail, updated_at)]
+        )
+
+    def set_scan_states(self, entries: list[tuple[str, int, int, int, int, str, str, str, str]]) -> None:
+        if not entries:
+            return
+        with self.connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO scan_state(
+                    source_key, inode, size, mtime_ns, cursor_rowid,
+                    covered_start, status, detail, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_key) DO UPDATE SET
+                    inode=excluded.inode,
+                    size=excluded.size,
+                    mtime_ns=excluded.mtime_ns,
+                    cursor_rowid=excluded.cursor_rowid,
+                    covered_start=excluded.covered_start,
+                    status=excluded.status,
+                    detail=excluded.detail,
+                    updated_at=excluded.updated_at
+                """,
+                [(_state_hash(k), *rest) for k, *rest in entries],
+            )
 
     def observe_source_total(
         self,
