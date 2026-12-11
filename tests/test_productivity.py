@@ -59,12 +59,7 @@ from agentic_productivity.model import (  # noqa: E402
 from agentic_productivity.reporting import (  # noqa: E402
     CHART_HEIGHT,
     CHART_WIDTH,
-    DEFAULT_REPORT_DAYS,
     MOCK_PNG,
-    HARNESS_COLORS,
-    TREND_COLOR,
-    _harness_config,
-    _linear_trend,
     build_report,
     mock_delivery,
     post_discord,
@@ -386,9 +381,6 @@ class ProductivityTests(unittest.TestCase):
                 self.assertEqual(rows[("2026-08-07", "sessions", "Pi Agent")], 2)
                 self.assertEqual(rows[("2026-08-08", "prompts", "Pi Agent")], 1)
                 self.assertEqual(rows[("2026-08-08", "prompts", "Codex")], 1)
-                report = build_report(database, date(2026, 8, 8), days=2)
-                series = {d["label"].split("  ")[0]: d["data"] for d in report.charts[2].config["data"]["datasets"]}
-                self.assertEqual(series["Pi Agent"], [2, 1])
                 with database.connect() as connection:
                     dumped = "\n".join(connection.iterdump())
                     self.assertEqual(connection.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 0)
@@ -1316,26 +1308,7 @@ esac
         self.database.finish_delivery(DAY, now, sent=True)
         self.assertTrue(self.database.is_sent(DAY))
 
-    def test_linear_trend_is_a_straight_least_squares_line(self) -> None:
-        self.assertEqual(_linear_trend([1, 3, 5]), [1.0, 3.0, 5.0])
-        self.assertEqual(_linear_trend([4, 4, 4]), [4.0, 4.0, 4.0])
-        self.assertEqual(_linear_trend([]), [])
-
-    def test_harness_charts_keep_colors_fixed_and_leave_off_tiny_harnesses(self) -> None:
-        config = _harness_config(
-            title_noun="agent sessions", noun="sessions", days=2, labels=["a", "b"],
-            series={"Codex": [100, 300], "Claude Code": [100, 100], "Hermes": [1, 0]},
-        )
-        bars = {item["label"].split("  ")[0]: item for item in config["data"]["datasets"] if item["type"] == "bar"}
-        self.assertEqual(set(bars), {"Codex", "Claude Code"})  # Hermes is under 1%
-        self.assertEqual(bars["Claude Code"]["backgroundColor"], HARNESS_COLORS["Claude Code"])
-        self.assertIn("Antigravity", HARNESS_COLORS)
-        self.assertEqual(config["options"]["scales"]["xTop"]["position"], "top")
-        self.assertEqual(config["options"]["scales"]["y"]["grace"], "8%")
-        self.assertEqual(config["options"]["plugins"]["title"]["text"], "400 agent sessions yesterday")
-        self.assertIn("trend ↑ up", config["options"]["plugins"]["subtitle"]["text"])
-
-    def test_report_contains_only_aggregates_and_mock_sends_four_files(self) -> None:
+    def test_report_contains_only_aggregates_and_mock_sends_one_chart(self) -> None:
         sensitive = "never-send-this-prompt"
         harness = HarnessResult("Codex")
         harness.add_session(DAY, "private-session-id")
@@ -1359,7 +1332,7 @@ esac
         response = mock.MagicMock()
         response.__enter__.return_value.status = 204
         with mock.patch("agentic_productivity.reporting.urllib.request.urlopen", return_value=response) as urlopen:
-            post_discord("https://discord.com/api/webhooks/test", report, [MOCK_PNG] * 4)
+            post_discord("https://discord.com/api/webhooks/test", report, [MOCK_PNG])
         request = urlopen.call_args.args[0]
         message = message_from_bytes(
             f"Content-Type: {request.get_header('Content-type')}\r\nMIME-Version: 1.0\r\n\r\n".encode()
@@ -1376,33 +1349,13 @@ esac
         self.assertNotIn("private-session-id", serialized)
         self.assertNotIn("Partial coverage", report.content)
         self.assertNotIn("All installed collectors", report.content)
-        self.assertEqual(len(report.charts), 4)
-        self.assertEqual(len(report.charts[0].config["data"]["labels"]), DEFAULT_REPORT_DAYS)
-        self.assertIn("last 2 weeks", report.charts[3].config["options"]["plugins"]["subtitle"]["text"])
-        self.assertIn("last 90 days", report.charts[0].config["options"]["plugins"]["title"]["text"])
-        for chart in report.charts:
-            self.assertTrue(chart.config["options"]["plugins"]["legend"]["display"])
-            self.assertEqual(chart.config["options"]["plugins"]["legend"]["position"], "top")
-        commit_trend = report.charts[0].config["data"]["datasets"][-1]
-        self.assertEqual(commit_trend["label"], "Long-term trend")
-        self.assertEqual(commit_trend["borderColor"], TREND_COLOR)
-        for chart in report.charts[1:3]:
-            self.assertEqual(chart.width, 1620)  # 3:2
-            self.assertIn("last 90 days", chart.config["options"]["plugins"]["subtitle"]["text"])
-            self.assertEqual(chart.config["type"], "bar")
-            self.assertTrue(chart.config["options"]["scales"]["x"]["stacked"])
-            self.assertTrue(chart.config["options"]["scales"]["y"]["stacked"])
-            trend = next(item for item in chart.config["data"]["datasets"] if item["label"].startswith("Trend: "))
-            self.assertEqual((trend["type"], trend["pointRadius"], trend["tension"]), ("line", 0, 0))
-            self.assertEqual(len(trend["data"]), DEFAULT_REPORT_DAYS)
-        self.assertEqual(delivered["attachments"], [
-            "1-commits.png",
-            "2-sessions.png",
-            "3-prompts.png",
-            "4-user-messages.png",
-        ])
+        # Commits, sessions and prompts stay in the local summary; only Local vs Cloud is charted.
+        self.assertEqual(report.totals, {"commits": 2, "sessions": 1, "prompts": 4})
+        self.assertEqual(len(report.charts), 1)
+        self.assertIn("last 2 weeks", report.charts[0].config["options"]["plugins"]["subtitle"]["text"])
+        self.assertEqual(delivered["attachments"], ["local-vs-cloud.png"])
 
-    def test_renderer_requests_the_90_day_full_hd_style(self) -> None:
+    def test_renderer_requests_the_3_2_dark_style(self) -> None:
         report = build_report(self.database, DAY)
 
         class Response:
@@ -1422,19 +1375,16 @@ esac
             return_value=Response(),
         ) as urlopen:
             image = render_chart(report.charts[0])
-            render_chart(report.charts[3])
 
-        request = urlopen.call_args_list[0].args[0]
-        payload = json.loads(request.data)
-        weekly = json.loads(urlopen.call_args_list[1].args[0].data)
-        self.assertEqual((weekly["width"], weekly["height"]), (1620, 1080))  # 3:2
-        self.assertIn('"formatter":function(v)', weekly["chart"])  # sent as JavaScript, not a quoted string
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual((payload["width"], payload["height"]), (1620, 1080))  # 3:2, the shape of Discord's tile
+        self.assertEqual((CHART_WIDTH, CHART_HEIGHT), (1620, 1080))
+        self.assertIn('"formatter":function(v)', payload["chart"])  # sent as JavaScript, not a quoted string
+        self.assertNotIn('"function(', payload["chart"])
         self.assertEqual(image, MOCK_PNG)
         self.assertEqual(payload["version"], "4")
-        self.assertEqual(payload["width"], CHART_WIDTH)
-        self.assertEqual(payload["height"], CHART_HEIGHT)
         self.assertEqual(payload["devicePixelRatio"], 1)
-        self.assertEqual(payload["backgroundColor"], "#0F172A")
+        self.assertEqual(payload["backgroundColor"], "#1A1A19")
 
     def test_missing_webhook_saves_private_local_report_without_rendering(self) -> None:
         now = datetime(2026, 8, 8, 8, 0, tzinfo=TEST_ZONE)
@@ -1469,7 +1419,7 @@ esac
         )
         chart_data = json.loads((report_dir / "charts.json").read_text(encoding="utf-8"))
         self.assertEqual(chart_data["report_day"], DAY.isoformat())
-        self.assertEqual(len(chart_data["charts"]), 4)
+        self.assertEqual(len(chart_data["charts"]), 1)
         self.assertEqual(report_dir.stat().st_mode & 0o777, 0o700)
         for path in report_dir.iterdir():
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -1610,7 +1560,7 @@ esac
         body = json.loads(mocked.stdout)
         self.assertEqual(body["status"], "mock-delivered")
         self.assertFalse(body["network"])
-        self.assertEqual(len(body["attachments"]), 4)
+        self.assertEqual(len(body["attachments"]), 1)
 
     def test_installer_is_idempotent_and_plist_contains_no_secret(self) -> None:
         app = self.root / "installed/app"

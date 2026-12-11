@@ -65,11 +65,9 @@
 
 ## Charts
 
-- Commits use a daily line and area chart.
-- Sessions and prompts use stacked daily bars. Bar height is the total; colored segments are harness contributions.
-- The original three charts have a dashed least-squares trend: one straight line across the displayed window.
-- Session and prompt trendlines use the combined daily total across all harnesses.
-- Sessions and prompts: the title is yesterday's total, and the subtitle says whether the trend is up, down (by 10% or more from its start), or flat. Each harness has a fixed brand color, and the legend shows its share of the window. Harnesses under 1% of the window are left off the bars, but every total, label, and trend still counts them. The peak day and yesterday are labeled.
-- Human-message adoption uses Local and Cloud lines on a fixed 0–100% axis, one point per week. Weeks are full 7-day blocks counted back from the report day, labeled by their last day. Each point pools that week's messages, so a quiet day cannot swing it. The title states the latest week's Cloud share. Unmeasured days are skipped; a week with none breaks the lines. Coverage details stay in the local summary. Legacy open-thread samples never feed this chart.
-- Only the message-adoption chart adapts its window: up to 14 unique measured dates → last 14 days; 15–30 → last 30 days; more than 30 → last 90 days (2, 4, or 12 weekly points). Count dates with a known local/cloud message percentage within the requested report history, including 0% and 100%. Failed, empty, and unknown-only days do not qualify. A shorter explicit report window remains the upper limit.
-- Charts are PNGs with a dark navy background, a top legend, and sparse date labels. Commits are 2048 × 1080; sessions, prompts, and message adoption are 3:2 (1620 × 1080).
+- The daily report has one chart: human-message cloud adoption. Commits, sessions, and prompts are still collected and stay in the local summary; their charts were removed on 2026-12-11.
+- It is one smooth line of the Cloud share on a fixed 0–100% axis, with a dashed 50% mark. The line, and the area between it and the mark, are green above 50% (more Cloud) and blue below it (more Local).
+- One point per day. Each point pools the messages of the 7 days ending that day, so a quiet day cannot swing it. Only days with a full 7-day pool are drawn. The title states the latest point: last week's Cloud share. The first measured day and the latest day show their value.
+- Unmeasured days are skipped; a point with none in its 7 days breaks the line. Coverage details stay in the local summary. Legacy open-thread samples never feed this chart.
+- The window adapts: up to 14 unique measured dates → last 14 days; 15–30 → last 28 days; more than 30 → last 84 days (2, 4, or 12 weeks). Count dates with a known local/cloud message percentage within the requested report history, including 0% and 100%. Failed, empty, and unknown-only days do not qualify. A shorter explicit report window remains the upper limit; under 7 days it is one pooled point.
+- The chart is a 3:2 PNG (1620 × 1080), the shape of Discord's image tile, with a dark background, no legend, and sparse date labels.

@@ -128,15 +128,13 @@ class MessageTests(unittest.TestCase):
         ], text=True, capture_output=True, check=True, timeout=30)
         output = json.loads(completed.stdout)
         self.assertEqual(output["status"], "mock-delivered")
-        self.assertIn("4-user-messages.png", output["attachments"])
+        self.assertEqual(output["attachments"], ["local-vs-cloud.png"])
         report = build_report(self.database, self.now.date(), days=2)
-        chart = report.charts[3].config
-        local, cloud = chart["data"]["datasets"]
-        self.assertEqual((local["label"], cloud["label"]), ("Local", "Cloud"))
+        chart = report.charts[0].config
+        cloud = chart["data"]["datasets"][0]
+        self.assertEqual(cloud["label"], "Cloud")
         # One point pools the whole 2-day window; the unmeasured day adds nothing.
-        self.assertEqual(local["data"], [6.25])
         self.assertEqual(cloud["data"], [93.75])
-        self.assertEqual((local["borderColor"], cloud["borderColor"]), ("#60A5FA", "#34D399"))
         self.assertEqual(chart["options"]["plugins"]["title"]["text"], "94% of your messages went to Cloud in the last 2 days")
         self.assertEqual(chart["options"]["scales"]["y"]["max"], 100)
         self.assertIn("Unknown message location: 1", report.content)
@@ -167,7 +165,7 @@ class MessageTests(unittest.TestCase):
         self.scan()
         rows = self.database.user_message_series(self.now.date()-timedelta(days=1), self.now.date())
         self.assertEqual([(r["local_count"], r["cloud_count"]) for r in rows], [(0, 1), (3, 0)])
-        self.assertEqual(build_report(self.database, self.now.date(), days=2).charts[3].config["data"]["datasets"][1]["data"], [25])  # 1 cloud of 4 messages, pooled
+        self.assertEqual(build_report(self.database, self.now.date(), days=2).charts[0].config["data"]["datasets"][0]["data"], [25])  # 1 cloud of 4 messages, pooled
         # Both the 23-hour and 25-hour local days include their entire history.
         for day in (date(2026, 3, 8), date(2026, 11, 1)):
             start = datetime.combine(day, datetime.min.time(), self.zone)
@@ -205,7 +203,7 @@ class MessageTests(unittest.TestCase):
         self.connections["bb"].execute("DELETE FROM events")
         self.connections["bb"].commit()
         self.scan()
-        chart = lambda: build_report(self.database, self.now.date(), days=1).charts[3].config["data"]["datasets"][1]["data"]
+        chart = lambda: build_report(self.database, self.now.date(), days=1).charts[0].config["data"]["datasets"][0]["data"]
         self.assertEqual(chart(), [50])
         root = self.home / ".gui-cloudroom"
         root.rename(self.home / "missing-profile")
@@ -228,7 +226,7 @@ class MessageTests(unittest.TestCase):
         root.rename(self.home / "unused-profile")
         self.event("bb", "unknown", thread="private-unknown-thread")
         self.scan()
-        self.assertIsNone(build_report(self.database, self.now.date(), days=1).charts[3].config["data"]["datasets"][1]["data"][0])
+        self.assertIsNone(build_report(self.database, self.now.date(), days=1).charts[0].config["data"]["datasets"][0]["data"][0])
         self.connections["bb"].execute("UPDATE threads SET environment_id='local' WHERE id='private-unknown-thread'")
         self.connections["bb"].commit()
         self.scan()
@@ -237,7 +235,7 @@ class MessageTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BB_DATA_DIR": str(root)}):
             result = self.scan()
         self.assertTrue(all(item["coverage"] == "error" for item in result["sources"].values()))
-        self.assertIsNone(build_report(self.database, self.now.date(), days=1).charts[3].config["data"]["datasets"][1]["data"][0])
+        self.assertIsNone(build_report(self.database, self.now.date(), days=1).charts[0].config["data"]["datasets"][0]["data"][0])
 
     def test_chart_window_uses_message_days_never_legacy_thread_samples(self):
         for measured, window in ((0, 14), (1, 14), (6, 14), (14, 14), (15, 30), (30, 30), (31, 90)):
@@ -252,22 +250,20 @@ class MessageTests(unittest.TestCase):
                 self.store(database, self.now.date() - timedelta(days=100), 1, 1)
                 database.store_bb_placement(BbPlacement(0, 100, 0, Coverage("BB placement", True, "full")), self.now)
                 report = build_report(database, self.now.date())
-                chart = report.charts[3].config
-                # One point per full week, counted back from the report day.
+                chart = report.charts[0].config
+                # One point per day over whole weeks, each pooling the 7 days that end on it.
                 weeks = window // 7
-                week_ends = [7 * week for week in reversed(range(weeks))]
-                expected = [0 if any(end + day in offsets for day in range(7)) else None for end in week_ends]
-                self.assertEqual(chart["data"]["labels"], [(self.now.date()-timedelta(days=end)).strftime("%b %-d") for end in week_ends])
-                self.assertEqual(chart["options"]["plugins"]["subtitle"]["text"], f"Local vs Cloud · one point per week · last {weeks} weeks")
+                ages = list(reversed(range(7 * weeks)))
+                expected = [0 if any(age + day in offsets for day in range(7)) else None for age in ages]
+                self.assertEqual(len(chart["data"]["labels"]), 7 * weeks)
+                self.assertEqual(chart["data"]["labels"][-1], self.now.date().strftime("%b %-d"))
+                self.assertEqual(chart["options"]["plugins"]["subtitle"]["text"],
+                                 f"Cloud share of your messages · 7-day average · last {weeks} weeks")
                 self.assertEqual(chart["options"]["plugins"]["title"]["text"],
                                  "0% of your messages went to Cloud last week" if measured else "Your messages: Local vs Cloud")
-                self.assertEqual(chart["data"]["datasets"][1]["data"], expected)
-                self.assertEqual(chart["data"]["datasets"][0]["data"], [100 if value is not None else None for value in expected])
-                self.assertFalse(chart["data"]["datasets"][1]["spanGaps"])
-                for other in report.charts[:3]:
-                    self.assertEqual(len(other.config["data"]["labels"]), 90)
-                    self.assertIn("last 90 days", json.dumps(other.config["options"]["plugins"]))
-                short = build_report(database, self.now.date(), days=7).charts[3].config
+                self.assertEqual(chart["data"]["datasets"][0]["data"], expected)
+                self.assertFalse(chart["data"]["datasets"][0]["spanGaps"])
+                short = build_report(database, self.now.date(), days=7).charts[0].config
                 self.assertEqual(len(short["data"]["labels"]), 1)
                 self.assertIn("last 7 days", short["options"]["plugins"]["subtitle"]["text"])
 

@@ -221,20 +221,17 @@ class BbTests(unittest.TestCase):
                 ):
                     database.store_bb_placement(sample, self.now - timedelta(days=offset))
                 report = build_report(database, self.now.date())
-                chart = report.charts[3].config
-                week_ends = [self.now.date() - timedelta(days=7), self.now.date()]
-                self.assertEqual(chart["data"]["labels"], [d.strftime("%b %-d") for d in week_ends])
+                chart = report.charts[0].config
+                # No measured message days: the last 2 weeks, one empty point per day.
+                self.assertEqual(len(chart["data"]["labels"]), 14)
+                self.assertEqual(chart["data"]["labels"][-1], self.now.date().strftime("%b %-d"))
                 self.assertEqual(chart["options"]["plugins"]["title"]["text"], "Your messages: Local vs Cloud")
                 self.assertEqual(chart["options"]["plugins"]["subtitle"]["text"],
-                                 "Local vs Cloud · one point per week · last 2 weeks")
-                self.assertEqual(chart["data"]["datasets"][1]["data"], [None] * 2)
-                self.assertEqual(chart["data"]["datasets"][0]["data"], [None] * 2)
-                self.assertFalse(chart["data"]["datasets"][1]["spanGaps"])
-                for other in report.charts[:3]:
-                    self.assertEqual(len(other.config["data"]["labels"]), 90)
-                    self.assertIn("last 90 days", json.dumps(other.config["options"]["plugins"]))
+                                 "Cloud share of your messages · 7-day average · last 2 weeks")
+                self.assertEqual(chart["data"]["datasets"][0]["data"], [None] * 14)
+                self.assertFalse(chart["data"]["datasets"][0]["spanGaps"])
                 # Explicit shorter reports must not acquire extra days.
-                short = build_report(database, self.now.date(), days=7).charts[3].config
+                short = build_report(database, self.now.date(), days=7).charts[0].config
                 self.assertEqual(len(short["data"]["labels"]), 1)
                 self.assertIn("last 7 days", short["options"]["plugins"]["subtitle"]["text"])
 
@@ -273,8 +270,8 @@ class BbTests(unittest.TestCase):
         self.assertEqual((placement["local_count"], placement["cloud_count"], placement["unknown_count"]), (2, 2, 2))
         self.assertEqual(placement["scope"], "BB + Cloudroom")
         self.assertEqual(placement["cloudroom_samples"], 1)
-        self.assertEqual(report.charts[3].config["data"]["datasets"][1]["data"], [None])
-        for output in (dump, completed.stdout, report.content, json.dumps(report.charts[3].config)):
+        self.assertEqual(report.charts[0].config["data"]["datasets"][0]["data"], [None])
+        for output in (dump, completed.stdout, report.content, json.dumps(report.charts[0].config)):
             self.assertNotIn("private-", output)
             self.assertNotIn("private prompt", output)
             self.assertNotIn(str(self.home), output)

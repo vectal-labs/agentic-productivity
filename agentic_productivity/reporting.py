@@ -21,43 +21,30 @@ from .local_timezone import local_timezone
 QUICKCHART_URL = "https://quickchart.io/chart"
 KEYCHAIN_SERVICE = "com.corral.agentic-productivity.discord-webhook"
 DEFAULT_REPORT_DAYS = 90
-CHART_WIDTH = 2048
+CHART_WIDTH = 1620  # 3:2, the shape of Discord's image tile
 CHART_HEIGHT = 1080
-NARROW_CHART_WIDTH = 1620  # 3:2
+BACKGROUND = "#1A1A19"
+INK = "#FFFFFF"
+MUTED = "#C3C2B7"
+CLOUD_COLOR = "#22B581"
+LOCAL_COLOR = "#3987E5"
 # QuickChart runs these as JavaScript; render_chart unquotes them.
 PERCENT_LABEL = "function(v){return v==null?'':Math.round(v)+'%'}"
 PERCENT_TICK = "function(v){return v+'%'}"
-HIDE_UNDERSCORE_LEGEND = "function(i){return !(i.text||'').startsWith('_')}"
-LEGEND_IN_DATASET_ORDER = "function(a,b){return a.datasetIndex-b.datasetIndex}"
+MORE_CLOUD = "function(){return 'More Cloud'}"
+MORE_LOCAL = "function(){return 'More Local'}"
+# Each stretch of the line is Cloud green above the 50% mark and Local blue below it.
+SPLIT_LINE = "function(c){return (c.p0.parsed.y+c.p1.parsed.y)/2>=50?'%s':'%s'}" % (CLOUD_COLOR, LOCAL_COLOR)
+JAVASCRIPT = (PERCENT_LABEL, PERCENT_TICK, MORE_CLOUD, MORE_LOCAL, SPLIT_LINE)
 MOCK_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
-# Fixed per harness so a color means the same harness on every day's chart.
-HARNESS_COLORS = {
-    "Claude Code": "#D97757",  # Anthropic clay
-    "Antigravity": "#38BDF8",  # sky cyan
-    "Codex": "#10A37F",  # OpenAI green
-    "Cursor CLI": "#A1A1AA",
-    "Cursor GUI": "#E4E4E7",
-    "Pi Agent": "#F472B6",
-    "Factory Droid": "#FACC15",
-    "OpenCode": "#60A5FA",
-    "Hermes": "#A78BFA",
-    "GitHub Copilot": "#8957E5",
-    "Kimi Code": "#22D3EE",
-    "FX": "#FB923C",
-}
-OTHER_HARNESS_COLOR = "#64748B"
-# Harnesses below this share of the window are left off the bars; totals still count them.
-MIN_HARNESS_SHARE = 0.01
-TREND_COLOR = "#94A3B8"
 
 
 @dataclass(frozen=True)
 class Chart:
     filename: str
     config: dict[str, Any]
-    width: int = CHART_WIDTH
 
 
 @dataclass(frozen=True)
@@ -137,203 +124,6 @@ def _date_spine(start: date, end: date) -> list[date]:
     return [date.fromordinal(value) for value in range(start.toordinal(), end.toordinal() + 1)]
 
 
-def _base_options(title: str, *, stacked: bool = False) -> dict[str, Any]:
-    return {
-        "responsive": True,
-        "maintainAspectRatio": False,
-        "animation": False,
-        "interaction": {"mode": "index", "intersect": False},
-        "plugins": {
-            "title": {
-                "display": True,
-                "text": title,
-                "color": "#E2E8F0",
-                "font": {"size": 38, "weight": "normal"},
-                "padding": {"top": 18, "bottom": 8},
-            },
-            "legend": {
-                "display": True,
-                "position": "top",
-                "align": "center",
-                "labels": {
-                    "color": "#A3B1C6",
-                    "boxWidth": 27,
-                    "boxHeight": 20,
-                    "padding": 24,
-                    "font": {"size": 21},
-                },
-            },
-        },
-        "scales": {
-            "x": {
-                "stacked": stacked,
-                "ticks": {
-                    "color": "#94A3B8",
-                    "font": {"size": 19},
-                    "maxRotation": 0,
-                    "autoSkip": True,
-                    "maxTicksLimit": 16,
-                    "padding": 8,
-                },
-                "grid": {"display": False, "drawBorder": False},
-                "border": {"display": False},
-            },
-            "y": {
-                "stacked": stacked,
-                "beginAtZero": True,
-                "ticks": {
-                    "color": "#94A3B8",
-                    "font": {"size": 19},
-                    "precision": 0,
-                    "maxTicksLimit": 9,
-                    "padding": 12,
-                },
-                "grid": {"color": "#1E293B", "lineWidth": 1, "drawBorder": False},
-                "border": {"display": False},
-            },
-        },
-        "layout": {
-            "padding": {
-                "left": 28,
-                "right": 28,
-                "top": 10 if stacked else 36,
-                "bottom": 12,
-            }
-        },
-    }
-
-
-def _linear_trend(values: list[int]) -> list[float]:
-    if not values:
-        return []
-    if len(values) == 1:
-        return [float(values[0])]
-    midpoint = (len(values) - 1) / 2
-    mean = sum(values) / len(values)
-    denominator = sum((index - midpoint) ** 2 for index in range(len(values)))
-    slope = sum(
-        (index - midpoint) * (value - mean) for index, value in enumerate(values)
-    ) / denominator
-    intercept = mean - slope * midpoint
-    return [round(intercept + slope * index, 2) for index in range(len(values))]
-
-
-def _trend_dataset(values: list[int]) -> dict[str, Any]:
-    return {
-        "type": "line",
-        "label": "Long-term trend",
-        "data": _linear_trend(values),
-        "borderColor": TREND_COLOR,
-        "backgroundColor": "rgba(0,0,0,0)",
-        "borderWidth": 3,
-        "borderDash": [10, 8],
-        "fill": False,
-        "pointRadius": 0,
-        "pointHoverRadius": 0,
-        "tension": 0,
-        "lineTension": 0,
-        "stack": "trend",
-    }
-
-
-def _commits_config(*, title: str, labels: list[str], commits: list[int]) -> dict[str, Any]:
-    line = {
-        "label": "Commits",
-        "data": commits,
-        "borderColor": "#7C3AED",
-        "backgroundColor": "rgba(124,58,237,0.18)",
-        "borderWidth": 4,
-        "fill": True,
-        "tension": 0,
-        "pointRadius": 4,
-        "pointHoverRadius": 5,
-    }
-    return {
-        "type": "line",
-        "data": {"labels": labels, "datasets": [line, _trend_dataset(commits)]},
-        "options": _base_options(title),
-    }
-
-
-def _trend_direction(trend: list[float]) -> tuple[str, str]:
-    """Arrow and words for the trend line: up or down by 10%+ from its start, otherwise flat."""
-    start, end = (trend[0], trend[-1]) if trend else (0.0, 0.0)
-    if start <= 0:
-        return ("↑", "up") if end > 0 else ("→", "flat")
-    change = round(100 * (end - start) / start)
-    if change >= 10:
-        return "↑", f"up {change}%"
-    if change <= -10:
-        return "↓", f"down {-change}%"
-    return "→", "flat"
-
-
-def _harness_config(
-    *, title_noun: str, noun: str, days: int, labels: list[str], series: dict[str, list[int]]
-) -> dict[str, Any]:
-    """Stacked daily bars by harness with yesterday's total as the headline and a straight trend line."""
-    totals = [sum(values[index] for values in series.values()) for index in range(len(labels))]
-    grand = sum(totals)
-    shown = {
-        name: values for name, values in series.items() if sum(values) >= MIN_HARNESS_SHARE * grand
-    } or series
-    trend = _linear_trend(totals)
-    arrow, direction = _trend_direction(trend)
-    peak, last = max(range(len(totals)), key=totals.__getitem__), len(totals) - 1
-
-    options = _base_options(f"{totals[-1]:,} {title_noun} yesterday", stacked=True)
-    plugins = options["plugins"]
-    plugins["title"].update({"align": "start", "color": "#F1F5F9", "font": {"size": 52, "weight": "bold"},
-                             "padding": {"top": 8, "bottom": 4}})
-    plugins["subtitle"] = {"display": True, "align": "start", "color": "#94A3B8", "font": {"size": 25},
-                           "padding": {"bottom": 22},
-                           "text": f"Daily {noun} by harness · last {days} days · trend {arrow} {direction}"}
-    plugins["legend"]["align"] = "start"
-    plugins["legend"]["labels"].update({"color": "#CBD5E1", "usePointStyle": True, "pointStyle": "circle",
-                                        "boxWidth": 16, "boxHeight": 16, "padding": 26, "font": {"size": 22},
-                                        "filter": HIDE_UNDERSCORE_LEGEND, "sort": LEGEND_IN_DATASET_ORDER})
-    plugins["datalabels"] = {"display": False}
-    options["scales"]["x"]["ticks"].update({"font": {"size": 20}, "maxTicksLimit": 9})
-    # Keep a clean gap between the top legend and the highest Y-axis tick label.
-    options["scales"]["xTop"] = {
-        "position": "top",
-        "display": True,
-        "grid": {"display": False},
-        "border": {"display": False},
-        "ticks": {"display": True, "color": "rgba(0,0,0,0)", "font": {"size": 16}, "maxTicksLimit": 1},
-    }
-    options["scales"]["y"]["grace"] = "8%"
-    options["scales"]["y"]["ticks"].update({"font": {"size": 20}, "maxTicksLimit": 6, "padding": 10})
-    options["layout"]["padding"] = {"left": 44, "right": 56, "top": 36, "bottom": 28}
-
-    datasets: list[dict[str, Any]] = [
-        {
-            "type": "bar",
-            "label": f"{name}  {round(100 * sum(values) / grand)}%" if grand else name,
-            "data": values,
-            "backgroundColor": HARNESS_COLORS.get(name, OTHER_HARNESS_COLOR),
-            "borderWidth": 0,
-            "borderRadius": 4,
-            "stack": "metrics",
-            "barPercentage": 0.8,
-            "categoryPercentage": 0.94,
-            "order": 2,
-        }
-        for name, values in shown.items()
-    ]
-    datasets.append({**_trend_dataset(totals), "label": f"Trend: {direction}", "borderColor": "#E2E8F0",
-                     "backgroundColor": "#E2E8F0", "borderDash": [12, 8], "order": 0})
-    # Invisible series that labels the peak and latest day with the full total.
-    datasets.append({
-        "type": "line", "label": "_total", "data": totals, "showLine": False, "pointRadius": 0,
-        "pointHoverRadius": 0, "stack": "total",
-        "datalabels": {"display": [index in (peak, last) and totals[index] > 0 for index in range(len(totals))],
-                       "anchor": "end", "align": "top", "offset": 4, "color": "#F1F5F9",
-                       "font": {"size": 24, "weight": "bold"}, "clip": False},
-    })
-    return {"type": "bar", "data": {"labels": labels, "datasets": datasets}, "options": options}
-
-
 def _cloud_share(counts: list[tuple[int, int] | None]) -> float | None:
     """Cloud share of the pooled (local, cloud) message counts; unmeasured days are None and skipped."""
     local = sum(item[0] for item in counts if item)
@@ -341,52 +131,98 @@ def _cloud_share(counts: list[tuple[int, int] | None]) -> float | None:
     return round(100 * cloud / (local + cloud), 2) if local + cloud else None
 
 
-def _placement_config(spine: list[date], counts: list[tuple[int, int] | None]) -> dict[str, Any]:
-    """Local and Cloud share of human messages, one point per week, weeks counted back from the report day."""
+def _placement_config(
+    spine: list[date], counts: list[tuple[int, int] | None], shown_days: int
+) -> dict[str, Any]:
+    """Cloud share of human messages as one smooth line against the 50% mark.
+
+    One point per day, each pooling the 7 days that end on it, so a quiet day cannot swing it. Only days with a
+    full pool behind them are drawn: the last `shown_days` in whole weeks, or one point for a shorter report."""
     span = min(7, len(spine))
-    weeks = max(1, len(spine) // 7)
-    ends = [len(spine) - span * index for index in reversed(range(weeks))]
-    cloud = [_cloud_share(counts[end - span:end]) for end in ends]
-    local = [None if value is None else round(100 - value, 2) for value in cloud]
+    weeks = max(1, min(shown_days, len(spine)) // 7)
+    first = max(span - 1, len(spine) - weeks * span)
+    days = spine[first:]
+    cloud = [_cloud_share(counts[index - span + 1:index + 1]) for index in range(first, len(spine))]
+    count, last = len(cloud), len(cloud) - 1
+    measured = [index for index, value in enumerate(cloud) if value is not None]
+
     period = "last week" if span == 7 else "yesterday" if span == 1 else f"in the last {span} days"
     title = "Your messages: Local vs Cloud"
     if cloud[-1] is not None:
         title = f"{round(cloud[-1])}% of your messages went to Cloud {period}"
-    window = f"one point per week · last {weeks} weeks" if weeks > 1 else f"last {span} days" if span > 1 else "last day"
-    options = _base_options(title)
-    plugins = options["plugins"]
-    plugins["title"].update({"align": "start", "font": {"size": 46, "weight": "bold"},
-                             "padding": {"top": 8, "bottom": 6}})
-    plugins["subtitle"] = {"display": True, "text": f"Local vs Cloud · {window}", "color": "#94A3B8",
-                           "align": "start", "font": {"size": 26}, "padding": {"bottom": 26}}
-    plugins["legend"]["align"] = "end"
-    plugins["legend"]["labels"]["font"] = {"size": 23}
-    plugins["datalabels"] = {"display": False}
-    options["scales"]["x"]["ticks"].update({"font": {"size": 22}, "maxTicksLimit": 12, "padding": 10})
-    options["scales"]["y"].update({"min": 0, "max": 100})
-    options["scales"]["y"]["ticks"].update({"font": {"size": 22}, "stepSize": 25, "callback": PERCENT_TICK})
-    options["layout"]["padding"] = {"left": 40, "right": 70, "top": 34, "bottom": 28}
+    shown = f"{count // 7} weeks" if count % 7 == 0 else f"{count} days"
+    window = f"7-day average · last {shown}" if count > 1 else f"last {span} days" if span > 1 else "last day"
+    step = max(1, round(count / 6))
+    labels = [day.strftime("%b %-d") if (last - index) % step == 0 else "" for index, day in enumerate(days)]
 
-    def dataset(name: str, values: list, color: str, align: str, shown: list[bool]) -> dict[str, Any]:
-        return {
-            "label": name, "data": values, "borderColor": color, "backgroundColor": color,
-            "borderWidth": 6, "fill": False, "pointRadius": 8, "pointHoverRadius": 8,
-            "tension": 0, "spanGaps": False,
-            "datalabels": {
-                "display": shown, "color": color, "backgroundColor": "#0F172A", "borderRadius": 4,
-                "padding": 3, "font": {"size": 21, "weight": "bold"}, "align": align, "anchor": "end",
-                "offset": 16, "formatter": PERCENT_LABEL, "clip": False,
-            },
-        }
+    # Value labels: the first measured day (small, up and to the right) and the latest day (big, to the right).
+    start = measured[0] if measured and measured[0] != last else None
+    marked = [index in (start, last) and cloud[index] is not None for index in range(count)]
+    line = {
+        "label": "Cloud", "data": cloud, "borderColor": CLOUD_COLOR, "segment": {"borderColor": SPLIT_LINE},
+        "borderWidth": 8, "spanGaps": False,
+        "cubicInterpolationMode": "monotone", "order": 1,
+        "fill": {"target": {"value": 50}, "above": "rgba(34,181,129,0.24)", "below": "rgba(57,135,229,0.24)"},
+        "pointRadius": [12 if index == last else 9 if shown else 0 for index, shown in enumerate(marked)],
+        "pointBackgroundColor": [INK if index == last else LOCAL_COLOR if (cloud[index] or 0) < 50 else CLOUD_COLOR
+                                 for index in range(count)],
+        "pointBorderColor": BACKGROUND, "pointBorderWidth": 6,
+        "datalabels": {
+            "display": marked, "color": INK, "formatter": PERCENT_LABEL, "anchor": "center", "clip": False,
+            "align": ["right" if index == last else -45 for index in range(count)],
+            "offset": [26 if index == last else 16 for index in range(count)],
+            "font": [{"size": 50, "weight": "bold"} if index == last else {"size": 34, "weight": "bold"}
+                     for index in range(count)],
+        },
+    }
+    halfway = {
+        "label": "50%", "data": [50] * count, "borderColor": "rgba(255,255,255,0.5)", "borderWidth": 2.5,
+        "borderDash": [11, 11], "pointRadius": 0, "fill": False, "order": 2, "datalabels": {"display": False},
+    }
+    datasets = [line, halfway]
+    if count >= 14 and measured:
+        # Each side's name sits in the corner the line stays furthest from.
+        edge = max(2, count // 4)
+        left = [value for value in cloud[:edge] if value is not None] or [50]
+        right = [value for value in cloud[-edge:] if value is not None] or [50]
+
+        def corner(name: str, at_left: bool, height: int, color: str) -> dict[str, Any]:
+            return {
+                "label": name, "data": [height if index == (0 if at_left else last) else None for index in range(count)],
+                "showLine": False, "pointRadius": 0, "fill": False, "order": 0,
+                "datalabels": {"display": True, "formatter": MORE_CLOUD if height > 50 else MORE_LOCAL, "color": color,
+                               "align": "right" if at_left else "left", "anchor": "center", "offset": 22,
+                               "font": {"size": 33, "weight": "bold"}, "clip": False},
+            }
+
+        datasets += [corner("More Cloud", max(left) <= max(right), 94, "#4FD3A4"),
+                     corner("More Local", min(left) > min(right), 6, "#6AA9F5")]
 
     return {
         "type": "line",
-        "data": {"labels": [spine[end - 1].strftime("%b %-d") for end in ends], "datasets": [
-            dataset("Local", local, "#60A5FA", "top", [value is not None for value in local]),
-            # Tiny Cloud labels would sit on the date axis.
-            dataset("Cloud", cloud, "#34D399", "bottom", [value is not None and value >= 8 for value in cloud]),
-        ]},
-        "options": options,
+        "data": {"labels": labels, "datasets": datasets},
+        "options": {
+            "responsive": True, "maintainAspectRatio": False, "animation": False,
+            "layout": {"padding": {"left": 64, "right": 190, "top": 44, "bottom": 40}},
+            "plugins": {
+                "legend": {"display": False},
+                "datalabels": {"display": False},
+                "title": {"display": True, "text": title, "align": "start", "color": INK,
+                          "font": {"size": max(46, min(78, 2650 // len(title))), "weight": "bold"},
+                          "padding": {"top": 10, "bottom": 8}},
+                "subtitle": {"display": True, "text": f"Cloud share of your messages · {window}", "align": "start",
+                             "color": MUTED, "font": {"size": 35}, "padding": {"bottom": 44}},
+            },
+            "scales": {
+                "x": {"ticks": {"color": MUTED, "font": {"size": 30}, "maxRotation": 0, "autoSkip": False,
+                                "padding": 14},
+                      "grid": {"display": False}, "border": {"display": True, "color": "rgba(255,255,255,0.22)"}},
+                "y": {"min": 0, "max": 100,
+                      "ticks": {"color": MUTED, "font": {"size": 30}, "stepSize": 25, "padding": 18,
+                                "callback": PERCENT_TICK},
+                      "grid": {"color": "rgba(255,255,255,0.07)", "lineWidth": 1.5}, "border": {"display": False}},
+            },
+        },
     }
 
 
@@ -395,36 +231,11 @@ def build_report(
 ) -> Report:
     start = report_day - timedelta(days=days - 1)
     spine = _date_spine(start, report_day)
-    labels = [day.strftime("%b %-d") for day in spine]
-    raw: dict[str, dict[str, dict[date, int]]] = {}
-    for row in database.series(start, report_day):
-        raw.setdefault(row["metric"], {}).setdefault(row["harness"], {})[
-            date.fromisoformat(row["day"])
-        ] = int(row["count"])
-
-    commits = [raw.get("commits", {}).get("git", {}).get(day, 0) for day in spine]
-
-    def harness_series(metric: str) -> dict[str, list[int]]:
-        candidates = {
-            harness: [values.get(day, 0) for day in spine]
-            for harness, values in raw.get(metric, {}).items()
-        }
-        return dict(
-            sorted(
-                ((harness, values) for harness, values in candidates.items() if sum(values)),
-                key=lambda item: (-sum(item[1]), item[0]),
-            )
-        )
-
-    sessions = harness_series("sessions")
-    prompts = harness_series("prompts")
-    yesterday_sessions = sum(values[-1] for values in sessions.values())
-    yesterday_prompts = sum(values[-1] for values in prompts.values())
-    totals = {
-        "commits": commits[-1],
-        "sessions": yesterday_sessions,
-        "prompts": yesterday_prompts,
-    }
+    # Commits, sessions and prompts are no longer charted; yesterday's totals stay in the local summary.
+    totals = {"commits": 0, "sessions": 0, "prompts": 0}
+    for row in database.series(report_day, report_day):
+        if row["metric"] in ("sessions", "prompts") or (row["metric"], row["harness"]) == ("commits", "git"):
+            totals[row["metric"]] += int(row["count"])
     content = (
         f"**Agentic productivity — {report_day.isoformat()}**\n"
         f"Commits: **{totals['commits']}** · Sessions: **{totals['sessions']}** · "
@@ -477,11 +288,7 @@ def build_report(
         counts.append((local, cloud) if row.get("available") and local + cloud else None)
     measured_days = sum(item is not None for item in counts)
     placement_days = min(days, 14 if measured_days <= 14 else 30 if measured_days <= 30 else 90)
-    placement_chart = Chart(
-        "4-user-messages.png",
-        _placement_config(spine[-placement_days:], counts[-placement_days:]),
-        NARROW_CHART_WIDTH,
-    )
+    chart = Chart("local-vs-cloud.png", _placement_config(spine, counts, placement_days))
     day_cloud = _cloud_share(counts[-1:])
     last = placement.get(report_day.isoformat(), {})
     if day_cloud is not None:
@@ -492,49 +299,20 @@ def build_report(
     if last.get("unknown_count"):
         content += f"\nUnknown message location: {last['unknown_count']} messages, excluded from percentages."
     content += "\nHuman messages only, from BB + Cloudroom; automated messages and retries excluded."
-    charts = (
-        Chart(
-            "1-commits.png",
-            _commits_config(title=f"Unique local commits — last {days} days", labels=labels, commits=commits),
-        ),
-        Chart(
-            "2-sessions.png",
-            _harness_config(
-                title_noun="agent sessions",
-                noun="sessions",
-                days=days,
-                labels=labels,
-                series=sessions or {"No measured sessions": [0] * len(spine)},
-            ),
-            NARROW_CHART_WIDTH,
-        ),
-        Chart(
-            "3-prompts.png",
-            _harness_config(
-                title_noun="prompts",
-                noun="prompts",
-                days=days,
-                labels=labels,
-                series=prompts or {"No measured prompts": [0] * len(spine)},
-            ),
-            NARROW_CHART_WIDTH,
-        ),
-        placement_chart,
-    )
-    return Report(report_day, content, charts, totals)
+    return Report(report_day, content, (chart,), totals)
 
 
 def render_chart(chart: Chart, *, timeout: int = 20) -> bytes:
     config = json.dumps(chart.config, separators=(",", ":"))
-    for function in (PERCENT_LABEL, PERCENT_TICK, HIDE_UNDERSCORE_LEGEND, LEGEND_IN_DATASET_ORDER):
+    for function in JAVASCRIPT:
         config = config.replace(json.dumps(function), function)
     body = json.dumps(
         {
             "version": "4",
-            "width": chart.width,
+            "width": CHART_WIDTH,
             "height": CHART_HEIGHT,
             "devicePixelRatio": 1,
-            "backgroundColor": "#0F172A",
+            "backgroundColor": BACKGROUND,
             "format": "png",
             "chart": config,
         },

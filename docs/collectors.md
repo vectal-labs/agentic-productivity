@@ -48,7 +48,7 @@ Run `./bin/agentic-productivity scan-messages --json` to backfill the last 90 da
 - `agentic_productivity/cloudroom.py` reads only placement metadata from `~/.gui-cloudroom/cloudroom.db` (falling back to legacy `bb.db`) and its own `host-id`. SQLite uses `mode=ro` with live WAL support and a two-second lock timeout. The GUI can be closed. No credential, prompt, or transcript reads are needed. Other Cloudroom profiles are not discovered automatically.
 - Both sources return aggregate local/remote/unknown counts and coverage. A failed expected source excludes that paired snapshot; its surviving source is never presented as a complete percentage. Previously measured profiles remain expected if they disappear.
 
-These legacy samples stay separate from native session totals and no longer feed the fourth chart. See [metric definitions](metrics.md#legacy-open-thread-placement). Run `./bin/agentic-productivity scan-placement --json` for one scan without reporting or delivery. `scan-bb` remains an alias; JSON's existing `cloud` fields now mean remote, and `sources` shows individual coverage.
+These legacy samples stay separate from native session totals and no longer feed the Local vs Cloud chart. See [metric definitions](metrics.md#legacy-open-thread-placement). Run `./bin/agentic-productivity scan-placement --json` for one scan without reporting or delivery. `scan-bb` remains an alias; JSON's existing `cloud` fields now mean remote, and `sources` shows individual coverage.
 
 ## Known limitations
 
